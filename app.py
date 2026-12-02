@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import threading
 import uuid
@@ -1046,10 +1047,10 @@ def index():
             vault_stats['assigned' if acc.is_allocated else 'unassigned'] += 1
         if acc.last_subscription_result == 'LIVE':
             vault_stats['live'] += 1
-        plan = acc.plan or ''
-        if 'Premium' in plan:
+        plan = (acc.plan or '').lower()
+        if 'premium' in plan:
             vault_stats['premium'] += 1
-        elif 'Standard' in plan:
+        elif 'standard' in plan:
             vault_stats['standard'] += 1
 
     my_fetched_accounts = AccountVault.query.filter_by(assigned_to_user_id=current_user.id).order_by(AccountVault.assigned_at.desc()).all() if current_user.role != 'admin' else []
@@ -1290,14 +1291,354 @@ def normalize_plan(plan_raw):
 
     p = str(plan_raw).strip().lower()
 
-    if "premium" in p or p in ["pre", "premium no ads"]:
+    if "premium" in p or p in ["pre", "premium no ads"] or "ultra hd" in p or "uhd" in p:
         return "Premium"
     if "standard" in p:
         return "Standard"
     if "basic" in p:
         return "Basic"
+    if "mobile" in p:
+        return "Mobile"
 
-    return str(plan_raw).strip() or "Unknown Plan"
+    return (str(plan_raw).strip() or "Unknown Plan")[:50]
+
+
+_COOKIE_ATTR_NAMES = frozenset({
+    "path", "domain", "expires", "max-age", "samesite",
+    "httponly", "secure", "priority", "partitioned",
+})
+_EMAIL_RE = re.compile(r'^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$')
+_COMBO_RE = re.compile(r'^([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\s*:\s*(.+)$')
+_EMAIL_PASS_PREFIX_RE = re.compile(
+    r'^(?:combo|account|acc|login|user(?:name)?|email|mail|tài\s*khoản|tk|email\s*[/&]\s*pass(?:word)?)\s*[:=]\s*(.+)$',
+    re.IGNORECASE,
+)
+_EMAIL_LABEL_RE = re.compile(
+    r'^(?:email|mail|account|acc|login|user(?:name)?|tài\s*khoản|tk)\s*[:=]\s*(.+)$',
+    re.IGNORECASE,
+)
+_PASS_LABEL_RE = re.compile(
+    r'^(?:pass(?:word)?|pw|pwd|mật\s*khẩu|mk)\s*[:=]\s*(.+)$',
+    re.IGNORECASE,
+)
+_PLAN_LABEL_RE = re.compile(
+    r'^(?:plan|subscription|sub|tier|package|gói(?:\s*cước)?)\s*[:=]\s*(.+)$',
+    re.IGNORECASE,
+)
+_COOKIE_LABEL_RE = re.compile(r'^cookies?\s*[:=]\s*(.+)$', re.IGNORECASE)
+_NETFLIX_COOKIE_KEY_RE = re.compile(r'(?:^|[;\s:=])(?:Secure)?NetflixId\s*=', re.IGNORECASE)
+_URL_RE = re.compile(r'https?://', re.IGNORECASE)
+_IGNORED_SEG_RE = re.compile(
+    r'^(?:link\s*[:=]|config\s*by\b|checker\s*by\b|by\s*[:=]|channel\s*[:=]|telegram\s*[:=]|t\.me/|@)',
+    re.IGNORECASE,
+)
+_OTHER_LABEL_RE = re.compile(
+    r'^(?:2fa|otp|totp|cookies?|phone|tel|country|region|exp(?:iry|ires)?|renew(?:al)?|billing|member\s*since|screens?|profiles?|extra\s*members?|payment|card|status|verified)\s*[:=]',
+    re.IGNORECASE,
+)
+_PHONE_SEG_RE = re.compile(r'^\+?\d[\d\s\-().]{5,}')
+_DATE_SEG_RE = re.compile(r'^\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}$')
+_COUNTRY_SEG_RE = re.compile(r'^[A-Z]{2}$')
+_PLAN_KEYWORD_RE = re.compile(
+    r'\b(premium|standard|basic|mobile|ultra\s*hd|uhd|extra\s*member|pre)\b',
+    re.IGNORECASE,
+)
+_EXACT_PLAN_WORD_RE = re.compile(
+    r'^(?:premium|standard|basic|mobile|ultra\s*hd|uhd|unknown\s*plan)(?:\s+with\s+ads|\s+no\s+ads|\s+hd|\s+4k)?$',
+    re.IGNORECASE,
+)
+
+
+def decode_txt_upload(raw_bytes):
+    if not raw_bytes:
+        return ""
+    if raw_bytes.startswith((b'\xff\xfe', b'\xfe\xff')):
+        try:
+            return raw_bytes.decode('utf-16')
+        except UnicodeDecodeError:
+            pass
+    for encoding in ('utf-8-sig', 'utf-8', 'cp1252'):
+        try:
+            return raw_bytes.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode('latin-1', errors='replace')
+
+
+def clean_netflix_cookies(raw_segments):
+    """Chuẩn hóa và loại bỏ các cookie trùng tên, trả về dạng `Name=Value; ...;`."""
+    ordered_pairs = []
+    seen_keys = set()
+
+    def add_pair(name, value):
+        name = (name or '').strip()
+        value = (value or '').strip()
+        if not name or not value:
+            return
+        if name.lower() in _COOKIE_ATTR_NAMES:
+            return
+        if re.search(r'\s', name):
+            return
+        key_lower = name.lower()
+        if key_lower not in seen_keys:
+            seen_keys.add(key_lower)
+            ordered_pairs.append((name, value))
+
+    for raw in raw_segments:
+        if not raw:
+            continue
+        text = str(raw).strip()
+        label_match = _COOKIE_LABEL_RE.match(text)
+        if label_match:
+            text = label_match.group(1).strip()
+
+        if text.startswith(('[', '{')):
+            try:
+                parsed_json = json.loads(text)
+                cookie_list = None
+                if isinstance(parsed_json, dict) and isinstance(parsed_json.get("cookies"), list):
+                    cookie_list = parsed_json["cookies"]
+                elif isinstance(parsed_json, list):
+                    cookie_list = parsed_json
+                if cookie_list is not None:
+                    for item in cookie_list:
+                        if isinstance(item, dict):
+                            add_pair(item.get("name"), item.get("value"))
+                    continue
+            except Exception:
+                pass
+
+        for part in text.split(';'):
+            part = part.strip()
+            if '=' not in part:
+                continue
+            name, value = part.split('=', 1)
+            add_pair(name, value)
+
+    if not ordered_pairs:
+        return ""
+    return "; ".join(f"{name}={value}" for name, value in ordered_pairs) + ";"
+
+
+def _is_cookie_segment(seg):
+    if _URL_RE.search(seg):
+        return False
+    if _NETFLIX_COOKIE_KEY_RE.search(seg):
+        return True
+    label_match = _COOKIE_LABEL_RE.match(seg)
+    if label_match:
+        val = label_match.group(1).strip()
+        if '=' in val or val.startswith(('[', '{')):
+            return True
+    if seg.startswith(('[', '{')):
+        try:
+            data = json.loads(seg)
+            items = data.get("cookies") if isinstance(data, dict) else data
+            if isinstance(items, list) and any(
+                isinstance(c, dict) and c.get("name") and c.get("value") for c in items
+            ):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _segment_looks_like_plan(seg):
+    if _PLAN_LABEL_RE.match(seg):
+        return True
+    if len(seg) > 60:
+        return False
+    if _OTHER_LABEL_RE.match(seg) or _PHONE_SEG_RE.match(seg) or _DATE_SEG_RE.match(seg) or _COUNTRY_SEG_RE.match(seg):
+        return False
+    return bool(_PLAN_KEYWORD_RE.search(seg))
+
+
+def parse_vault_txt_line(line):
+    """Tự động nhận biết email, mật khẩu, plan và cookies từ 1 dòng trong file TXT."""
+    raw_line = (line or '').strip().lstrip('\ufeff')
+    if not raw_line:
+        return None
+
+    if '|' in raw_line:
+        segments = [s.strip() for s in raw_line.split('|')]
+    elif '\t' in raw_line:
+        segments = [s.strip() for s in raw_line.split('\t')]
+    else:
+        segments = [raw_line]
+
+    segments = [s for s in segments if s]
+    if not segments:
+        return None
+
+    used = set()
+    ignored = set()
+
+    # 1. Thu thập và chuẩn hóa Cookies trước (tránh nhầm với các trường khác)
+    cookie_segments = []
+    for idx, seg in enumerate(segments):
+        if _is_cookie_segment(seg):
+            cookie_segments.append(seg)
+            used.add(idx)
+    cookies = clean_netflix_cookies(cookie_segments)
+
+    # 2. Đánh dấu các đoạn link / watermark không dùng để đoán mật khẩu hoặc plan
+    for idx, seg in enumerate(segments):
+        if idx in used:
+            continue
+        if _URL_RE.search(seg) or _IGNORED_SEG_RE.match(seg):
+            ignored.add(idx)
+
+    # 3. Nhận diện Email và Password
+    email = ""
+    password = ""
+    email_idx = None
+
+    # 3a. Ưu tiên định dạng combo email:password trong cùng 1 đoạn
+    for idx, seg in enumerate(segments):
+        if idx in used or idx in ignored:
+            continue
+        candidate = seg
+        prefix_match = _EMAIL_PASS_PREFIX_RE.match(candidate)
+        if prefix_match:
+            candidate = prefix_match.group(1).strip()
+        combo_match = _COMBO_RE.match(candidate)
+        if combo_match:
+            email = combo_match.group(1).strip()
+            password = combo_match.group(2).strip()
+            email_idx = idx
+            used.add(idx)
+            break
+
+    # 3b. Nếu không có combo, tìm email và mật khẩu ở các đoạn tách biệt
+    if not email:
+        for idx, seg in enumerate(segments):
+            if idx in used or idx in ignored:
+                continue
+            label_match = _EMAIL_LABEL_RE.match(seg)
+            candidate = label_match.group(1).strip() if label_match else seg
+            if _EMAIL_RE.match(candidate):
+                email = candidate
+                email_idx = idx
+                used.add(idx)
+                break
+
+    if email and not password:
+        # Tìm đoạn có nhãn mật khẩu rõ ràng trước
+        for idx, seg in enumerate(segments):
+            if idx in used or idx in ignored:
+                continue
+            pass_match = _PASS_LABEL_RE.match(seg)
+            if pass_match:
+                password = pass_match.group(1).strip()
+                used.add(idx)
+                break
+
+    if email and not password and email_idx is not None:
+        next_idx = email_idx + 1
+        if next_idx < len(segments) and next_idx not in used and next_idx not in ignored:
+            cand = segments[next_idx]
+            is_labeled_other = bool(_PLAN_LABEL_RE.match(cand) or _OTHER_LABEL_RE.match(cand))
+            has_other_plan = any(
+                i not in used and i not in ignored and i != next_idx and _segment_looks_like_plan(segments[i])
+                for i in range(len(segments))
+            )
+            is_sole_plan_word = bool(_EXACT_PLAN_WORD_RE.match(cand)) and not has_other_plan
+            if not is_labeled_other and not is_sole_plan_word:
+                password = cand
+                used.add(next_idx)
+
+    if not email or not password:
+        return None
+    if len(email) > 100 or len(password) > 100:
+        return None
+
+    # 4. Nhận diện Plan
+    plan = "Unknown Plan"
+    for idx, seg in enumerate(segments):
+        if idx in used or idx in ignored:
+            continue
+        plan_match = _PLAN_LABEL_RE.match(seg)
+        if plan_match:
+            plan = normalize_plan(plan_match.group(1))
+            used.add(idx)
+            break
+    else:
+        for idx, seg in enumerate(segments):
+            if idx in used or idx in ignored:
+                continue
+            if _segment_looks_like_plan(seg):
+                plan = normalize_plan(seg)
+                used.add(idx)
+                break
+
+    return {
+        "email": email,
+        "password": password,
+        "plan": plan[:50],
+        "cookies": cookies,
+    }
+
+
+def parse_vault_txt_content(text):
+    """Phân tích toàn bộ nội dung file TXT, đối chiếu trùng lặp trong file và trong kho DB."""
+    existing_emails = {
+        (row[0] or '').strip().lower()
+        for row in db.session.query(AccountVault.email).filter(AccountVault.email.isnot(None)).all()
+    }
+    seen_in_file = set()
+    items = []
+    to_insert = []
+    summary = {
+        "total_lines": 0,
+        "new_count": 0,
+        "duplicate_db_count": 0,
+        "duplicate_file_count": 0,
+        "invalid_count": 0,
+    }
+
+    for line_no, raw_line in enumerate((text or '').splitlines(), start=1):
+        stripped = raw_line.strip().lstrip('\ufeff')
+        if not stripped:
+            continue
+        summary["total_lines"] += 1
+        parsed = parse_vault_txt_line(stripped)
+        if not parsed:
+            summary["invalid_count"] += 1
+            items.append({
+                "line_number": line_no,
+                "email": "",
+                "password": "",
+                "plan": "",
+                "cookies": "",
+                "status": "invalid",
+                "raw_preview": stripped[:120],
+            })
+            continue
+
+        email_key = parsed["email"].lower()
+        if email_key in existing_emails:
+            status = "duplicate_db"
+            summary["duplicate_db_count"] += 1
+        elif email_key in seen_in_file:
+            status = "duplicate_file"
+            summary["duplicate_file_count"] += 1
+        else:
+            status = "new"
+            seen_in_file.add(email_key)
+            summary["new_count"] += 1
+            to_insert.append(parsed)
+
+        items.append({
+            "line_number": line_no,
+            "email": parsed["email"],
+            "password": parsed["password"],
+            "plan": parsed["plan"],
+            "cookies": parsed["cookies"],
+            "status": status,
+            "raw_preview": "",
+        })
+
+    return {"items": items, "to_insert": to_insert, "summary": summary}
 
 
 @app.route('/import_excel', methods=['POST'])
@@ -1340,6 +1681,100 @@ def import_excel():
             flash(f'Lỗi khi đọc file Excel: {str(e)}', 'error')
     else:
         flash('Vui lòng chỉ upload file đuôi .xlsx hoặc .xls', 'error')
+
+    return redirect(url_for('index') + '#view-vault')
+
+
+@app.route('/import_txt/preview', methods=['POST'])
+@login_required
+@admin_required
+def preview_import_txt():
+    text = None
+    if 'txt_file' in request.files and request.files['txt_file'].filename:
+        file = request.files['txt_file']
+        if not file.filename.lower().endswith('.txt'):
+            return jsonify({'success': False, 'message': 'Vui lòng chỉ chọn file đuôi .txt.'}), 400
+        text = decode_txt_upload(file.read())
+    elif request.is_json:
+        data = request.get_json(silent=True) or {}
+        if isinstance(data.get('raw_text'), str):
+            text = data['raw_text']
+    elif 'raw_text' in request.form:
+        text = request.form.get('raw_text', '')
+
+    if text is None or not text.strip():
+        return jsonify({'success': False, 'message': 'File TXT rỗng hoặc bạn chưa chọn file.'}), 400
+
+    result = parse_vault_txt_content(text)
+    preview_limit = 200
+    items = result["items"]
+    return jsonify({
+        'success': True,
+        'summary': result["summary"],
+        'items': items[:preview_limit],
+        'truncated': len(items) > preview_limit,
+    })
+
+
+@app.route('/import_txt', methods=['POST'])
+@login_required
+@admin_required
+def import_txt():
+    if 'txt_file' not in request.files:
+        flash('Không tìm thấy file TXT!', 'error')
+        return redirect(url_for('index') + '#view-vault')
+
+    file = request.files['txt_file']
+    if not file or file.filename == '':
+        flash('Bạn chưa chọn file TXT nào.', 'error')
+        return redirect(url_for('index') + '#view-vault')
+
+    if not file.filename.lower().endswith('.txt'):
+        flash('Vui lòng chỉ upload file đuôi .txt', 'error')
+        return redirect(url_for('index') + '#view-vault')
+
+    try:
+        text = decode_txt_upload(file.read())
+        parsed_result = parse_vault_txt_content(text)
+        to_insert = parsed_result["to_insert"]
+        summary = parsed_result["summary"]
+
+        for acc_data in to_insert:
+            db.session.add(AccountVault(
+                email=acc_data["email"],
+                password=acc_data["password"],
+                plan=acc_data["plan"],
+                cookies=acc_data["cookies"],
+                status='Chưa Check',
+            ))
+
+        db.session.commit()
+        count = len(to_insert)
+        dup_total = summary["duplicate_db_count"] + summary["duplicate_file_count"]
+        invalid_count = summary["invalid_count"]
+
+        log_activity(
+            'Import TXT kho',
+            f"Import {count} tài khoản mới (bỏ qua {dup_total} trùng lặp, {invalid_count} dòng không hợp lệ)"
+        )
+
+        details = []
+        if dup_total:
+            details.append(f"{dup_total} trùng lặp")
+        if invalid_count:
+            details.append(f"{invalid_count} dòng không nhận diện được")
+        suffix = f" (Bỏ qua: {', '.join(details)})" if details else ""
+
+        if count > 0:
+            flash(f'Đã import thành công {count} tài khoản mới từ file TXT vào kho!{suffix}', 'success')
+        else:
+            flash(f'Không có tài khoản mới nào được thêm từ file TXT.{suffix}', 'warning')
+    except IntegrityError:
+        db.session.rollback()
+        flash('Có tài khoản bị trùng email trong quá trình lưu. Vui lòng thử lại.', 'error')
+    except Exception as e:
+        db.session.rollback()
+        flash(f'Lỗi khi đọc file TXT: {str(e)}', 'error')
 
     return redirect(url_for('index') + '#view-vault')
 

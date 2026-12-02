@@ -377,6 +377,196 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(result.status_code, 410)
             self.assertFalse(result.get_json()["success"])
 
+    def test_parse_vault_txt_line_matches_nfpro_sample_and_deduplicates_cookies(self):
+        m = self.module
+        netflix_id = (
+            "v%3D3%26ct%3DBgjHlOvcAxL2Apu1VHAUoJV0cd0vjl0wvJY2g45rp77m6NzD0c4xjHjvPGGQT0v7VP2uUW0t"
+            "Dm5WtKT04EgoD8OTg20hN04y9Qq7xBW5uU0txE9g1W0HzsAdoOegXWGw06BCYegVFagjT48L0el87QX4AOUuh"
+            "DPsYUQNCZd8TTGbLp3VrN6GmpSWhOt_HTT2lMC6uTHS4GRJza7eIU6KBGsWw5a2X9FBNkoswS8m6z1QJMDaf"
+            "rm3BzTi0Gtdzuum6OMq5F2rotksy-Cu34f4BVYrWBiUfZmKfFt5HMk285Dgmypiwe_weg--JZkRT_LyQffox"
+            "PruLUO6ohA5mmyHa-tfhxm6qrjlaEXLVMkxwRhGITaz_yGt4L64ZuO-HFDAr9HzqqEZ9TON9FwWC-gxvzt-8"
+            "1jB90NS39RXkSryCHAmcI91oPsjQTAxmQVKXQ5KRvTCuVYBvxJsR7XZ4TjTan2DOV0OHh7eYqU1qLF7HeqPWV"
+            "O_JorLfpJpWnuuyqIXGAYiDgoMxqeRyIt_ZLB4JkO6%26pg%3D42UNTJHDJFDKJMKGHZKFRUT7ZQ%26ch%3D"
+            "AQEAEAABABSRgixktYpSboBxFIpRSX_RfxjpwWtMBiE"
+        )
+        secure_id = "v%3D3%26mac%3DAQEAEQABABR6rhmrd0nuob2se6NPtayZB_LpYGkLC48.%26dt%3D1756815463311"
+        repeated_secure = "; ".join([f"SecureNetflixId={secure_id}"] * 6)
+        sample_line = (
+            f"laplazarubi@gmail.com:hola2008 | ES | STANDARD | 03-11-2026 | +34691680587 (verified) | "
+            f"NetflixId={netflix_id}; {repeated_secure} | "
+            f"link = https://www.netflix.com/account?nftoken=BgjkwevcAxLDAah5hZT0zuQum6Hr8aar==| "
+            f"CONFIG BY : @Nfpro"
+        )
+
+        parsed = m.parse_vault_txt_line(sample_line)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["email"], "laplazarubi@gmail.com")
+        self.assertEqual(parsed["password"], "hola2008")
+        self.assertEqual(parsed["plan"], "Standard")
+        expected_cookies = f"NetflixId={netflix_id}; SecureNetflixId={secure_id};"
+        self.assertEqual(parsed["cookies"], expected_cookies)
+
+        # Ensure cleaned cookies parse cleanly for Playwright & login-link helpers
+        blob = m.parse_cookie_blob(parsed["cookies"])
+        self.assertEqual([(c["name"], c["value"]) for c in blob], [
+            ("NetflixId", netflix_id),
+            ("SecureNetflixId", secure_id),
+        ])
+
+    def test_parse_vault_txt_line_handles_diverse_formats_and_ignores_invalid(self):
+        m = self.module
+        cases = [
+            (
+                "PREMIUM | NetflixId=abc; SecureNetflixId=def | reordered@example.com:pa:ss:123",
+                {"email": "reordered@example.com", "password": "pa:ss:123", "plan": "Premium",
+                 "cookies": "NetflixId=abc; SecureNetflixId=def;"},
+            ),
+            (
+                "split@example.com | pass456 | Standard with ads | NetflixId=n1; SecureNetflixId=s1",
+                {"email": "split@example.com", "password": "pass456", "plan": "Standard",
+                 "cookies": "NetflixId=n1; SecureNetflixId=s1;"},
+            ),
+            (
+                "Email: labeled@example.com | Password: p789 | Plan: Ultra HD | 2FA: JBSWY3DPEHPK3PXP | "
+                "Cookies: NetflixId=a1; Path=/; Domain=.netflix.com; Secure; HttpOnly; SecureNetflixId=b2; SecureNetflixId=b2",
+                {"email": "labeled@example.com", "password": "p789", "plan": "Premium",
+                 "cookies": "NetflixId=a1; SecureNetflixId=b2;"},
+            ),
+            (
+                "twoseg@example.com:pw1 | BASIC | Extra Member: No | NetflixId=k1 | SecureNetflixId=k2",
+                {"email": "twoseg@example.com", "password": "pw1", "plan": "Basic",
+                 "cookies": "NetflixId=k1; SecureNetflixId=k2;"},
+            ),
+            (
+                'jsonck@example.com:pw2 | MOBILE | [{"name":"NetflixId","value":"j1"},{"name":"SecureNetflixId","value":"j2"},{"name":"SecureNetflixId","value":"j2"}]',
+                {"email": "jsonck@example.com", "password": "pw2", "plan": "Mobile",
+                 "cookies": "NetflixId=j1; SecureNetflixId=j2;"},
+            ),
+            (
+                "\ufefftab@example.com\tpassTab\tPremium\tNetflixId=t1; SecureNetflixId=t2",
+                {"email": "tab@example.com", "password": "passTab", "plan": "Premium",
+                 "cookies": "NetflixId=t1; SecureNetflixId=t2;"},
+            ),
+            (
+                "Email: combo-label@example.com:secret99 | STANDARD",
+                {"email": "combo-label@example.com", "password": "secret99", "plan": "Standard", "cookies": ""},
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw[:40]):
+                self.assertEqual(m.parse_vault_txt_line(raw), expected)
+
+        for invalid in (
+            "",
+            "   ",
+            "Email | Password | Plan | Cookies",
+            "=== NETFLIX HITS ===",
+            "CONFIG BY : @Nfpro",
+            "only-email@example.com | STANDARD | NetflixId=abc",
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(m.parse_vault_txt_line(invalid))
+
+    def test_import_txt_preview_and_upload_routes_with_dedup_and_access_control(self):
+        m = self.module
+        txt_body = (
+            "\ufeff"
+            "laplazarubi@gmail.com:hola2008 | ES | STANDARD | 03-11-2026 | +34691680587 (verified) | "
+            "NetflixId=nf1; SecureNetflixId=sn1; SecureNetflixId=sn1 | link = https://www.netflix.com/account?nftoken=xyz==| CONFIG BY : @Nfpro\r\n"
+            "\r\n"
+            "=== HEADER LINE ===\r\n"
+            "laplazarubi@gmail.com:hola2008 | ES | STANDARD | NetflixId=nf1; SecureNetflixId=sn1\r\n"
+            "prem-user@example.invalid | premPass | PREMIUM | NetflixId=nf2; SecureNetflixId=sn2; SecureNetflixId=sn2\r\n"
+        ).encode("utf-8")
+
+        created_emails = ["laplazarubi@gmail.com", "prem-user@example.invalid"]
+        try:
+            # CTV cannot preview or import TXT
+            ctv = self.web.test_client()
+            ctv.post("/login", data={"username": "test-alice", "password": self.password})
+            ctv_preview = ctv.post(
+                "/import_txt/preview",
+                data={"txt_file": (io.BytesIO(txt_body), "accounts.txt")},
+                headers={"X-Requested-With": "XMLHttpRequest"},
+            )
+            self.assertEqual(ctv_preview.status_code, 403)
+            ctv_import = ctv.post(
+                "/import_txt",
+                data={"txt_file": (io.BytesIO(txt_body), "accounts.txt")},
+            )
+            self.assertEqual(ctv_import.status_code, 302)
+
+            # Admin preview & import
+            admin = self.web.test_client()
+            admin.post("/login", data={"username": "test-admin", "password": self.password})
+
+            bad_ext = admin.post(
+                "/import_txt/preview",
+                data={"txt_file": (io.BytesIO(txt_body), "accounts.csv")},
+                headers={"X-Requested-With": "XMLHttpRequest"},
+            )
+            self.assertEqual(bad_ext.status_code, 400)
+
+            preview = admin.post(
+                "/import_txt/preview",
+                data={"txt_file": (io.BytesIO(txt_body), "accounts.TXT")},
+                headers={"X-Requested-With": "XMLHttpRequest"},
+            )
+            self.assertEqual(preview.status_code, 200)
+            payload = preview.get_json()
+            self.assertTrue(payload["success"])
+            self.assertEqual(payload["summary"], {
+                "total_lines": 4,
+                "new_count": 2,
+                "duplicate_db_count": 0,
+                "duplicate_file_count": 1,
+                "invalid_count": 1,
+            })
+            self.assertEqual(payload["items"][0]["email"], "laplazarubi@gmail.com")
+            self.assertEqual(payload["items"][0]["cookies"], "NetflixId=nf1; SecureNetflixId=sn1;")
+            self.assertEqual(payload["items"][0]["plan"], "Standard")
+            self.assertEqual(payload["items"][0]["status"], "new")
+
+            # Actual upload
+            upload = admin.post(
+                "/import_txt",
+                data={"txt_file": (io.BytesIO(txt_body), "accounts.txt")},
+            )
+            self.assertEqual(upload.status_code, 302)
+            self.assertTrue(upload.headers["Location"].endswith("#view-vault"))
+
+            with self.web.app_context():
+                acc1 = m.AccountVault.query.filter_by(email="laplazarubi@gmail.com").one()
+                self.assertEqual(acc1.password, "hola2008")
+                self.assertEqual(acc1.plan, "Standard")
+                self.assertEqual(acc1.cookies, "NetflixId=nf1; SecureNetflixId=sn1;")
+                self.assertEqual(acc1.status, "Chưa Check")
+
+                acc2 = m.AccountVault.query.filter_by(email="prem-user@example.invalid").one()
+                self.assertEqual(acc2.password, "premPass")
+                self.assertEqual(acc2.plan, "Premium")
+                self.assertEqual(acc2.cookies, "NetflixId=nf2; SecureNetflixId=sn2;")
+
+            # Re-previewing same file now flags both accounts as duplicate_db
+            re_preview = admin.post(
+                "/import_txt/preview",
+                data={"txt_file": (io.BytesIO(txt_body), "accounts.txt")},
+                headers={"X-Requested-With": "XMLHttpRequest"},
+            )
+            self.assertEqual(re_preview.status_code, 200)
+            self.assertEqual(re_preview.get_json()["summary"]["new_count"], 0)
+            self.assertEqual(re_preview.get_json()["summary"]["duplicate_db_count"], 3)
+
+            # Dashboard renders the TXT import form and imported accounts
+            dashboard_html = admin.get("/").get_data(as_text=True)
+            self.assertIn('action="/import_txt"', dashboard_html)
+            self.assertIn("laplazarubi@gmail.com", dashboard_html)
+            self.assertIn("prem-user@example.invalid", dashboard_html)
+        finally:
+            with self.web.app_context():
+                m.AccountVault.query.filter(m.AccountVault.email.in_(created_emails)).delete()
+                m.db.session.commit()
+
 
 if __name__ == "__main__":
     unittest.main()

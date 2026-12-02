@@ -947,18 +947,37 @@
                     </div>
                 </div>
 
-                <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-6">
-                    <div class="col-span-1 lg:col-span-3 bg-teal-50/50 p-5 rounded-xl border border-teal-100 shadow-sm flex flex-col md:flex-row items-center justify-between gap-4">
+                <div class="grid grid-cols-1 xl:grid-cols-2 gap-4 mb-6">
+                    <div class="bg-teal-50/50 p-5 rounded-xl border border-teal-100 shadow-sm flex flex-col justify-between gap-4">
                         <div>
                             <h3 class="font-bold text-teal-800 flex items-center"><i class="fas fa-file-excel mr-2 text-xl"></i> Import File Excel</h3>
                             <p class="text-xs text-teal-600 mt-1">File Excel yêu cầu 4 cột: <b>Email | Password | Plan | Cookies</b></p>
                         </div>
 
-                        <form action="/import_excel" method="POST" enctype="multipart/form-data" class="flex gap-3 w-full md:w-auto">
+                        <form action="/import_excel" method="POST" enctype="multipart/form-data" class="flex flex-col sm:flex-row gap-3 w-full">
                             <input type="file" name="excel_file" accept=".xlsx, .xls" required class="w-full bg-white border border-teal-200 text-teal-800 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-teal-500 outline-none file:mr-4 file:py-1 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-semibold file:bg-teal-50 file:text-teal-700 hover:file:bg-teal-100 cursor-pointer">
-                            <button type="submit" class="bg-gray-800 text-white px-6 py-2 rounded-lg text-sm font-bold hover:bg-gray-900 transition-all flex items-center gap-2 whitespace-nowrap shadow-md">
+                            <button type="submit" class="bg-gray-800 text-white px-5 py-2 rounded-lg text-sm font-bold hover:bg-gray-900 transition-all flex items-center justify-center gap-2 whitespace-nowrap shadow-md">
                                 <i class="fas fa-cloud-upload-alt"></i> Tải Lên
                             </button>
+                        </form>
+                    </div>
+
+                    <div class="bg-indigo-50/50 p-5 rounded-xl border border-indigo-100 shadow-sm flex flex-col justify-between gap-4">
+                        <div>
+                            <h3 class="font-bold text-indigo-800 flex items-center"><i class="fas fa-file-lines mr-2 text-xl"></i> Import File TXT (Tự nhận diện)</h3>
+                            <p class="text-xs text-indigo-600 mt-1">Tự tách <b>Tài khoản | Mật khẩu | Plan | Cookies</b> và tự động lọc trùng cookie từ file <code>.txt</code></p>
+                        </div>
+
+                        <form id="form-import-txt" action="/import_txt" method="POST" enctype="multipart/form-data" class="flex flex-col sm:flex-row gap-2.5 w-full">
+                            <input type="file" id="txt_file_input" name="txt_file" accept=".txt,text/plain" required class="w-full bg-white border border-indigo-200 text-indigo-900 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-indigo-500 outline-none file:mr-4 file:py-1 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100 cursor-pointer">
+                            <div class="flex gap-2 shrink-0">
+                                <button type="button" id="btn-preview-txt" onclick="previewTxtImport()" class="bg-white border border-indigo-300 text-indigo-700 px-4 py-2 rounded-lg text-sm font-bold hover:bg-indigo-100 transition-all flex items-center justify-center gap-1.5 whitespace-nowrap">
+                                    <i class="fas fa-eye"></i> Xem trước
+                                </button>
+                                <button type="submit" class="bg-indigo-600 text-white px-5 py-2 rounded-lg text-sm font-bold hover:bg-indigo-700 transition-all flex items-center justify-center gap-2 whitespace-nowrap shadow-md">
+                                    <i class="fas fa-cloud-upload-alt"></i> Tải Lên
+                                </button>
+                            </div>
                         </form>
                     </div>
                 </div>
@@ -997,7 +1016,7 @@
                             <tr>
                                 <td colspan="7" class="p-8 text-center text-gray-400">
                                     <i class="fas fa-box-open text-4xl mb-3 opacity-50"></i>
-                                    <p>Kho đang trống. Hãy upload file Excel để thêm tài khoản!</p>
+                                    <p>Kho đang trống. Hãy upload file Excel hoặc file TXT để thêm tài khoản!</p>
                                 </td>
                             </tr>
                             {% else %}
@@ -1249,6 +1268,47 @@
                 </button>
                 <button onclick="useFetchedAccount()" class="w-2/3 bg-teal-600 hover:bg-teal-700 text-white py-2.5 rounded-lg font-bold shadow-md transition-all">
                     Sử dụng Acc này
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <div id="modalPreviewTxt" class="fixed inset-0 bg-black/60 hidden backdrop-blur-sm z-50 flex items-center justify-center p-4">
+        <div class="bg-white rounded-2xl shadow-2xl w-full max-w-5xl p-6 relative max-h-[90vh] flex flex-col">
+            <button type="button" onclick="closePreviewTxtModal()" class="absolute top-4 right-4 text-gray-400 hover:text-red-500 transition-colors" aria-label="Đóng">
+                <i class="fas fa-times text-xl"></i>
+            </button>
+
+            <h3 class="text-xl font-bold text-indigo-800 flex items-center gap-2">
+                <i class="fas fa-file-lines text-indigo-600"></i> Xem trước dữ liệu Import TXT
+            </h3>
+            <p class="text-xs text-gray-500 mt-1 mb-4">Hệ thống tự động nhận diện Tài khoản, Mật khẩu, Plan và lọc trùng Cookies trước khi lưu vào kho.</p>
+
+            <div id="preview-txt-summary" class="flex flex-wrap gap-2 mb-4 text-xs font-bold"></div>
+            <p id="preview-txt-truncated" class="hidden text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mb-3"></p>
+
+            <div class="overflow-auto rounded-xl border border-gray-200 flex-1 min-h-0">
+                <table class="w-full text-left border-collapse text-xs">
+                    <thead class="bg-gray-50 text-gray-500 uppercase font-bold sticky top-0 border-b border-gray-200">
+                        <tr>
+                            <th class="p-3 w-14 text-center">Dòng</th>
+                            <th class="p-3">Tài khoản</th>
+                            <th class="p-3">Mật khẩu</th>
+                            <th class="p-3 text-center">Plan</th>
+                            <th class="p-3">Cookies</th>
+                            <th class="p-3 text-center">Trạng thái</th>
+                        </tr>
+                    </thead>
+                    <tbody id="preview-txt-tbody" class="divide-y divide-gray-100"></tbody>
+                </table>
+            </div>
+
+            <div class="mt-5 flex justify-end gap-3">
+                <button type="button" onclick="closePreviewTxtModal()" class="bg-gray-100 hover:bg-gray-200 text-gray-700 px-5 py-2.5 rounded-lg text-sm font-bold transition-all">
+                    Đóng
+                </button>
+                <button type="button" id="btn-confirm-txt-import" onclick="confirmTxtImport()" class="bg-indigo-600 hover:bg-indigo-700 text-white px-6 py-2.5 rounded-lg text-sm font-bold shadow-md transition-all flex items-center gap-2">
+                    <i class="fas fa-check"></i> Xác nhận Import
                 </button>
             </div>
         </div>
@@ -2205,6 +2265,158 @@
             const unverified = rows.length - live - death;
             showToastMessage(`Đã kiểm tra ${rows.length} tài khoản. Hoạt động ${live}, Death ${death}, chưa xác minh ${unverified}.`,
                 unverified > 0 ? 'warning' : 'success');
+        }
+
+        function closePreviewTxtModal() {
+            document.getElementById('modalPreviewTxt').classList.add('hidden');
+        }
+
+        function confirmTxtImport() {
+            const form = document.getElementById('form-import-txt');
+            const input = document.getElementById('txt_file_input');
+            if (!input || !input.files || input.files.length === 0) {
+                showToastMessage('Vui lòng chọn file TXT trước khi import.', 'warning');
+                return;
+            }
+            closePreviewTxtModal();
+            form.submit();
+        }
+
+        async function previewTxtImport() {
+            const input = document.getElementById('txt_file_input');
+            const btn = document.getElementById('btn-preview-txt');
+            if (!input || !input.files || input.files.length === 0) {
+                showToastMessage('Vui lòng chọn file .txt trước khi xem trước.', 'warning');
+                return;
+            }
+
+            const file = input.files[0];
+            if (!file.name.toLowerCase().endsWith('.txt')) {
+                showToastMessage('Vui lòng chỉ chọn file đuôi .txt.', 'warning');
+                return;
+            }
+
+            const formData = new FormData();
+            formData.append('txt_file', file);
+
+            const originalHTML = btn.innerHTML;
+            btn.disabled = true;
+            btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Đang đọc...';
+
+            try {
+                const res = await fetch('/import_txt/preview', {
+                    method: 'POST',
+                    headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                    body: formData
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) {
+                    showToastMessage(data.message || 'Không thể phân tích file TXT.', 'warning');
+                    return;
+                }
+
+                const summary = data.summary || {};
+                const summaryEl = document.getElementById('preview-txt-summary');
+                summaryEl.innerHTML = '';
+                const badges = [
+                    { text: `Tổng dòng: ${summary.total_lines || 0}`, cls: 'bg-gray-100 text-gray-700 border-gray-200' },
+                    { text: `Thêm mới: ${summary.new_count || 0}`, cls: 'bg-green-100 text-green-800 border-green-200' },
+                    { text: `Trùng trong kho: ${summary.duplicate_db_count || 0}`, cls: 'bg-amber-100 text-amber-800 border-amber-200' },
+                    { text: `Trùng trong file: ${summary.duplicate_file_count || 0}`, cls: 'bg-orange-100 text-orange-800 border-orange-200' },
+                    { text: `Không hợp lệ: ${summary.invalid_count || 0}`, cls: 'bg-red-100 text-red-800 border-red-200' },
+                ];
+                badges.forEach(b => {
+                    const span = document.createElement('span');
+                    span.className = `px-3 py-1 rounded-full border ${b.cls}`;
+                    span.textContent = b.text;
+                    summaryEl.appendChild(span);
+                });
+
+                const truncEl = document.getElementById('preview-txt-truncated');
+                if (data.truncated) {
+                    truncEl.textContent = `Đang hiển thị ${(data.items || []).length} dòng đầu tiên. Tất cả ${summary.new_count || 0} tài khoản mới vẫn sẽ được import khi bấm xác nhận.`;
+                    truncEl.classList.remove('hidden');
+                } else {
+                    truncEl.classList.add('hidden');
+                }
+
+                const tbody = document.getElementById('preview-txt-tbody');
+                tbody.innerHTML = '';
+                const statusMeta = {
+                    new: { label: 'Thêm mới', cls: 'bg-green-100 text-green-800' },
+                    duplicate_db: { label: 'Đã có trong kho', cls: 'bg-amber-100 text-amber-800' },
+                    duplicate_file: { label: 'Trùng trong file', cls: 'bg-orange-100 text-orange-800' },
+                    invalid: { label: 'Không nhận diện được', cls: 'bg-red-100 text-red-800' },
+                };
+
+                (data.items || []).forEach(item => {
+                    const tr = document.createElement('tr');
+                    tr.className = item.status === 'invalid' ? 'bg-red-50/40' : 'hover:bg-gray-50';
+
+                    const tdLine = document.createElement('td');
+                    tdLine.className = 'p-3 text-center text-gray-400 font-mono';
+                    tdLine.textContent = String(item.line_number || '');
+
+                    const tdEmail = document.createElement('td');
+                    tdEmail.className = 'p-3 font-semibold text-gray-900';
+                    tdEmail.textContent = item.status === 'invalid' ? (item.raw_preview || '—') : (item.email || '—');
+
+                    const tdPass = document.createElement('td');
+                    tdPass.className = 'p-3 font-mono text-red-600';
+                    tdPass.textContent = item.password || '—';
+
+                    const tdPlan = document.createElement('td');
+                    tdPlan.className = 'p-3 text-center';
+                    if (item.plan) {
+                        const planSpan = document.createElement('span');
+                        const isPremium = item.plan.toLowerCase().includes('premium');
+                        planSpan.className = `px-2 py-0.5 rounded font-bold border ${isPremium ? 'bg-purple-100 text-purple-700 border-purple-200' : 'bg-blue-50 text-blue-700 border-blue-200'}`;
+                        planSpan.textContent = item.plan;
+                        tdPlan.appendChild(planSpan);
+                    } else {
+                        tdPlan.textContent = '—';
+                    }
+
+                    const tdCookies = document.createElement('td');
+                    tdCookies.className = 'p-3';
+                    if (item.cookies) {
+                        const ck = document.createElement('span');
+                        ck.className = 'font-mono text-gray-500 bg-gray-50 px-1.5 py-0.5 rounded border border-gray-100 block max-w-[260px] truncate';
+                        ck.title = item.cookies;
+                        ck.textContent = item.cookies.length > 48 ? `${item.cookies.slice(0, 48)}...` : item.cookies;
+                        tdCookies.appendChild(ck);
+                    } else {
+                        tdCookies.className = 'p-3 text-gray-400';
+                        tdCookies.textContent = 'Không có';
+                    }
+
+                    const tdStatus = document.createElement('td');
+                    tdStatus.className = 'p-3 text-center';
+                    const meta = statusMeta[item.status] || { label: item.status || '', cls: 'bg-gray-100 text-gray-600' };
+                    const stSpan = document.createElement('span');
+                    stSpan.className = `px-2 py-0.5 rounded-full font-bold whitespace-nowrap ${meta.cls}`;
+                    stSpan.textContent = meta.label;
+                    tdStatus.appendChild(stSpan);
+
+                    tr.append(tdLine, tdEmail, tdPass, tdPlan, tdCookies, tdStatus);
+                    tbody.appendChild(tr);
+                });
+
+                const confirmBtn = document.getElementById('btn-confirm-txt-import');
+                const newCount = summary.new_count || 0;
+                confirmBtn.disabled = newCount === 0;
+                confirmBtn.classList.toggle('opacity-50', newCount === 0);
+                confirmBtn.classList.toggle('cursor-not-allowed', newCount === 0);
+                confirmBtn.innerHTML = `<i class="fas fa-check"></i> Xác nhận Import (${newCount} tài khoản)`;
+
+                document.getElementById('modalPreviewTxt').classList.remove('hidden');
+            } catch (err) {
+                console.error(err);
+                showToastMessage('Lỗi kết nối khi phân tích file TXT.', 'warning');
+            } finally {
+                btn.disabled = false;
+                btn.innerHTML = originalHTML;
+            }
         }
 
         async function adminSubmitTVCode() {
