@@ -668,6 +668,124 @@ class AccessTests(unittest.TestCase):
                 m.AccountVault.query.filter(m.AccountVault.email.in_(emails)).delete()
                 m.db.session.commit()
 
+    def test_extract_and_persist_netflix_account_info_matches_requested_format(self):
+        m = self.module
+        runtime_json = {
+            "reactContext": {
+                "models": {
+                    "userInfo": {
+                        "data": {
+                            "countryOfSignup": "ES",
+                            "memberSince": "2022-11-18",
+                            "emailAddress": "naiaalberdi@gmail.com",
+                        }
+                    },
+                    "membership": {
+                        "data": {
+                            "localizedPlanName": "Standard",
+                            "nextBillingDate": "18 December 2026",
+                            "paymentMethods": [
+                                {"mopType": "VISA", "lastFour": "2102"},
+                            ],
+                        }
+                    },
+                }
+            },
+            "falcorCache": {
+                "profiles": {
+                    "g1": {"summary": {"value": {"profileName": "Sora"}}},
+                    "g2": {"summary": {"value": {"profileName": "Runa"}}},
+                    "g3": {"summary": {"value": {"profileName": "Jack"}}},
+                    "g4": {"summary": {"value": {"profileName": "David"}}},
+                    "g5": {"summary": {"value": {"profileName": "Infantil"}}},
+                }
+            },
+        }
+        info = m.extract_netflix_account_info(runtime_json=runtime_json, status_code="LIVE")
+        expected_text = (
+            "Status: Active\n"
+            "Region: Spain\n"
+            "Member Since: 18 Nov 2022\n"
+            "Plan: Standard\n"
+            "Payment: VISA - 2102 ( 1 CC )\n"
+            "Next Billing: 18 Dec 2026\n"
+            "Profiles: Sora, Runa, Jack, David, Infantil\n"
+            "Email: naiaalberdi@gmail.com"
+        )
+        self.assertEqual(m.format_account_info_text(info), expected_text)
+
+        # HTML escaped + Spanish body fallback test
+        html_escaped = (
+            '<script>var x = {"countryOfSignup":"ES","emailAddress":"es\\x40example.com",'
+            '"profileName":"Ana"};</script>'
+        )
+        spanish_body = (
+            "Miembro desde: 18 de noviembre de 2022\n"
+            "Plan: Estándar con anuncios\n"
+            "MASTERCARD •••• 9988\n"
+            "Próximo pago: 18 de diciembre de 2026"
+        )
+        info_es = m.extract_netflix_account_info(html=html_escaped, body_text=spanish_body, status_code="LIVE")
+        self.assertEqual(info_es["region"], "Spain")
+        self.assertEqual(info_es["member_since"], "18 Nov 2022")
+        self.assertEqual(info_es["plan"], "Standard with Ads")
+        self.assertEqual(info_es["payment"], "MASTERCARD - 9988 ( 1 CC )")
+        self.assertEqual(info_es["next_billing"], "18 Dec 2026")
+        self.assertEqual(info_es["profiles"], ["Ana"])
+        self.assertEqual(info_es["email"], "es@example.com")
+
+        # End-to-end persistence via /check_account and clearing via /reset_vault
+        client = self.web.test_client()
+        client.post("/login", data={"username": "test-admin", "password": self.password})
+        email = "naiaalberdi@gmail.com"
+        with self.web.app_context():
+            row = m.AccountVault(
+                email=email,
+                password="pw",
+                plan="Unknown Plan",
+                cookies="NetflixId=live123; SecureNetflixId=sec123;",
+            )
+            m.db.session.add(row)
+            m.db.session.commit()
+            row_id = row.id
+
+        try:
+            with patch.object(m, "sync_playwright") as playwright, patch.object(m.time, "sleep"):
+                browser = playwright.return_value.__enter__.return_value.chromium.launch.return_value
+                page = browser.new_context.return_value.new_page.return_value
+                page.url = "https://www.netflix.com/YourAccount"
+                page.goto.return_value.ok = True
+                page.inner_text.return_value = "Next billing date: 18 Dec 2026"
+                page.content.return_value = "<html><body>" + ("x" * 150) + "</body></html>"
+                page.evaluate.return_value = {"runtime": runtime_json, "dom": {}}
+                plan_link = page.locator.return_value.first
+                plan_link.is_visible.return_value = True
+                page.locator.return_value.all.return_value = [plan_link]
+
+                res = client.post(f"/check_account/{row_id}")
+
+            self.assertEqual(res.status_code, 200)
+            acc_json = res.get_json()["account"]
+            self.assertEqual(acc_json["plan"], "Standard")
+            self.assertEqual(acc_json["account_info_text"], expected_text)
+            self.assertEqual(acc_json["account_info"]["region"], "Spain")
+            self.assertEqual(acc_json["account_info"]["profiles"], ["Sora", "Runa", "Jack", "David", "Infantil"])
+
+            page_html = client.get("/").get_data(as_text=True)
+            self.assertIn("modalAccountInfo", page_html)
+            self.assertIn("Spain", page_html)
+            self.assertIn("18 Dec 2026", page_html)
+
+            reset_res = client.post(f"/reset_vault/{row_id}")
+            self.assertEqual(reset_res.status_code, 200)
+            with self.web.app_context():
+                refreshed = m.db.session.get(m.AccountVault, row_id)
+                self.assertIsNone(refreshed.account_info)
+        finally:
+            with self.web.app_context():
+                m.AccountVault.query.filter_by(email=email).delete()
+                m.db.session.commit()
+
 
 if __name__ == "__main__":
     unittest.main()

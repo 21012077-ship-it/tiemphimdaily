@@ -130,6 +130,37 @@ class AccountVault(db.Model):
     assigned_at = db.Column(db.DateTime, nullable=True)
     last_checked_at = db.Column(db.DateTime, nullable=True)
     next_recheck_at = db.Column(db.DateTime, nullable=True)
+    account_info = db.Column(db.Text, nullable=True)
+
+    @property
+    def parsed_account_info(self):
+        if not self.account_info:
+            return {}
+        try:
+            data = json.loads(self.account_info)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    @property
+    def account_info_text(self):
+        info = self.parsed_account_info
+        if not info:
+            return ''
+        return format_account_info_text(info, fallback_email=self.email or '')
+
+    def record_account_info(self, info):
+        if not isinstance(info, dict) or not info:
+            return
+        cleaned = dict(info)
+        if not cleaned.get('email') and self.email:
+            cleaned['email'] = self.email
+        if cleaned.get('plan') and cleaned['plan'] != 'Unknown Plan':
+            self.plan = normalize_plan(cleaned['plan'])[:50]
+            cleaned['plan'] = self.plan
+        elif self.plan and not cleaned.get('plan'):
+            cleaned['plan'] = self.plan
+        self.account_info = json.dumps(cleaned, ensure_ascii=False)
 
     @hybrid_property
     def is_allocated(self):
@@ -449,6 +480,11 @@ with app.app_context():
                 db.session.execute(text("ALTER TABLE account_vault ADD COLUMN last_checked_at DATETIME"))
             if 'next_recheck_at' not in columns:
                 db.session.execute(text("ALTER TABLE account_vault ADD COLUMN next_recheck_at DATETIME"))
+            if 'account_info' not in columns:
+                if db.engine.dialect.name == 'postgresql':
+                    db.session.execute(text("ALTER TABLE account_vault ADD COLUMN IF NOT EXISTS account_info TEXT"))
+                else:
+                    db.session.execute(text("ALTER TABLE account_vault ADD COLUMN account_info TEXT"))
             db.session.commit()
 
         if 'premium_account' in user_tables:
@@ -559,11 +595,14 @@ def get_visible_premiums(visible_slots):
 def format_vault_check(acc):
     return {
         "id": acc.id,
+        "plan": acc.plan,
         "is_allocated": acc.is_allocated,
         "is_unusable": acc.is_unusable,
         "allocation_label": acc.allocation_label,
         "subscription_result": acc.last_subscription_result,
         "subscription_label": acc.subscription_label,
+        "account_info": acc.parsed_account_info,
+        "account_info_text": acc.account_info_text,
     }
 
 
@@ -737,7 +776,708 @@ def report_check_error(stage, error):
     return 'UNKNOWN', f"{message} Mã đối chiếu: {reference}."
 
 
+_last_check_details = threading.local()
+
+_COUNTRY_NAMES = {
+    "AD": "Andorra", "AE": "United Arab Emirates", "AF": "Afghanistan", "AG": "Antigua and Barbuda",
+    "AL": "Albania", "AM": "Armenia", "AO": "Angola", "AR": "Argentina", "AT": "Austria",
+    "AU": "Australia", "AZ": "Azerbaijan", "BA": "Bosnia and Herzegovina", "BB": "Barbados",
+    "BD": "Bangladesh", "BE": "Belgium", "BF": "Burkina Faso", "BG": "Bulgaria", "BH": "Bahrain",
+    "BO": "Bolivia", "BR": "Brazil", "BS": "Bahamas", "BW": "Botswana", "BY": "Belarus",
+    "BZ": "Belize", "CA": "Canada", "CH": "Switzerland", "CI": "Ivory Coast", "CL": "Chile",
+    "CM": "Cameroon", "CN": "China", "CO": "Colombia", "CR": "Costa Rica", "CU": "Cuba",
+    "CY": "Cyprus", "CZ": "Czech Republic", "DE": "Germany", "DK": "Denmark", "DO": "Dominican Republic",
+    "DZ": "Algeria", "EC": "Ecuador", "EE": "Estonia", "EG": "Egypt", "ES": "Spain", "ET": "Ethiopia",
+    "FI": "Finland", "FJ": "Fiji", "FR": "France", "GB": "United Kingdom", "GE": "Georgia",
+    "GH": "Ghana", "GR": "Greece", "GT": "Guatemala", "HK": "Hong Kong", "HN": "Honduras",
+    "HR": "Croatia", "HT": "Haiti", "HU": "Hungary", "ID": "Indonesia", "IE": "Ireland",
+    "IL": "Israel", "IN": "India", "IQ": "Iraq", "IS": "Iceland", "IT": "Italy", "JM": "Jamaica",
+    "JO": "Jordan", "JP": "Japan", "KE": "Kenya", "KH": "Cambodia", "KR": "South Korea",
+    "KW": "Kuwait", "KZ": "Kazakhstan", "LA": "Laos", "LB": "Lebanon", "LK": "Sri Lanka",
+    "LT": "Lithuania", "LU": "Luxembourg", "LV": "Latvia", "LY": "Libya", "MA": "Morocco",
+    "MD": "Moldova", "ME": "Montenegro", "MK": "North Macedonia", "MM": "Myanmar", "MN": "Mongolia",
+    "MO": "Macao", "MT": "Malta", "MU": "Mauritius", "MV": "Maldives", "MX": "Mexico",
+    "MY": "Malaysia", "MZ": "Mozambique", "NA": "Namibia", "NG": "Nigeria", "NI": "Nicaragua",
+    "NL": "Netherlands", "NO": "Norway", "NP": "Nepal", "NZ": "New Zealand", "OM": "Oman",
+    "PA": "Panama", "PE": "Peru", "PH": "Philippines", "PK": "Pakistan", "PL": "Poland",
+    "PR": "Puerto Rico", "PT": "Portugal", "PY": "Paraguay", "QA": "Qatar", "RO": "Romania",
+    "RS": "Serbia", "RU": "Russia", "SA": "Saudi Arabia", "SE": "Sweden", "SG": "Singapore",
+    "SI": "Slovenia", "SK": "Slovakia", "SN": "Senegal", "SV": "El Salvador", "TH": "Thailand",
+    "TN": "Tunisia", "TR": "Turkey", "TT": "Trinidad and Tobago", "TW": "Taiwan", "TZ": "Tanzania",
+    "UA": "Ukraine", "UG": "Uganda", "UK": "United Kingdom", "US": "United States", "UY": "Uruguay",
+    "UZ": "Uzbekistan", "VE": "Venezuela", "VN": "Vietnam", "ZA": "South Africa", "ZM": "Zambia",
+    "ZW": "Zimbabwe",
+}
+
+_MONTH_MAP = {
+    # English
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9, "oct": 10, "october": 10,
+    "nov": 11, "november": 11, "dec": 12, "december": 12,
+    # Spanish / Portuguese / French / German / Italian
+    "ene": 1, "enero": 1, "janv": 1, "janvier": 1, "januar": 1, "gen": 1, "gennaio": 1, "janeiro": 1,
+    "febrero": 2, "févr": 2, "février": 2, "februar": 2, "febbraio": 2, "fevereiro": 2,
+    "marzo": 3, "mars": 3, "märz": 3, "março": 3,
+    "abr": 4, "abril": 4, "avr": 4, "avril": 4, "aprile": 4,
+    "mayo": 5, "mai": 5, "maggio": 5, "maio": 5,
+    "junio": 6, "juin": 6, "juni": 6, "giugno": 6, "junho": 6,
+    "julio": 7, "juil": 7, "juillet": 7, "juli": 7, "luglio": 7, "julho": 7,
+    "ago": 8, "agosto": 8, "août": 8,
+    "septiembre": 9, "set": 9, "setembro": 9, "settembre": 9, "septembre": 9,
+    "octubre": 10, "okt": 10, "oktober": 10, "ottobre": 10, "out": 10, "outubro": 10, "octobre": 10,
+    "noviembre": 11, "novembre": 11, "novembro": 11,
+    "dic": 12, "diciembre": 12, "déc": 12, "décembre": 12, "dez": 12, "dezember": 12, "dezembro": 12, "dicembre": 12,
+}
+
+_CARD_BRAND_LABELS = {
+    "VISA": "VISA",
+    "MASTERCARD": "MASTERCARD",
+    "MASTER CARD": "MASTERCARD",
+    "MC": "MASTERCARD",
+    "AMEX": "AMEX",
+    "AMERICAN EXPRESS": "AMEX",
+    "DISCOVER": "DISCOVER",
+    "JCB": "JCB",
+    "DINERS": "DINERS",
+    "DINERS CLUB": "DINERS",
+    "ELO": "ELO",
+    "HIPERCARD": "HIPERCARD",
+    "UNIONPAY": "UNIONPAY",
+    "CARTE BANCAIRE": "CARTE BANCAIRE",
+    "CB": "CARTE BANCAIRE",
+    "MIR": "MIR",
+}
+
+_NON_CARD_PAYMENT_LABELS = {
+    "PAYPAL": "PayPal",
+    "GIFT_CARD": "Gift Card",
+    "GIFT CARD": "Gift Card",
+    "DIRECT_DEBIT": "Direct Debit",
+    "DIRECT DEBIT": "Direct Debit",
+    "SEPA": "SEPA Direct Debit",
+    "APPLE": "Apple Billing",
+    "ITUNES": "Apple Billing",
+    "GOOGLE": "Google Play",
+    "GOOGLE_PLAY": "Google Play",
+    "GOOGLE PLAY": "Google Play",
+    "CARRIER": "Carrier Billing",
+    "DCB": "Carrier Billing",
+    "IDEAL": "iDEAL",
+    "UPI": "UPI",
+    "GCASH": "GCash",
+    "MOMO": "MoMo",
+}
+
+_IGNORED_PROFILE_NAMES = frozenset({
+    "add profile", "manage profiles", "thêm hồ sơ", "quản lý hồ sơ",
+    "agregar perfil", "añadir perfil", "administrar perfiles",
+    "ajouter un profil", "gérer les profils", "profil hinzufügen",
+    "adicionar perfil", "gerenciar perfis", "profiles", "hồ sơ", "perfiles",
+})
+
+
+def _decode_netflix_escapes(raw):
+    if not isinstance(raw, str) or not raw:
+        return ""
+    text = re.sub(r'\\x([0-9a-fA-F]{2})', lambda m: chr(int(m.group(1), 16)), raw)
+    text = re.sub(r'\\u([0-9a-fA-F]{4})', lambda m: chr(int(m.group(1), 16)), text)
+    return text.replace('\\/', '/')
+
+
+def _format_netflix_date(value):
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        for k in ("value", "formatted", "formattedDate", "text", "label", "date"):
+            if k in value and value[k] is not None:
+                return _format_netflix_date(value[k])
+        return ""
+    if isinstance(value, (int, float)) and value > 0:
+        ts = value / 1000.0 if value > 10**11 else float(value)
+        try:
+            dt = datetime.utcfromtimestamp(ts)
+            return f"{dt.day} {dt.strftime('%b %Y')}"
+        except Exception:
+            return ""
+
+    s = _decode_netflix_escapes(str(value)).strip()
+    if not s:
+        return ""
+
+    # ISO YYYY-MM-DD
+    m = re.match(r'^(\d{4})-(\d{1,2})-(\d{1,2})', s)
+    if m:
+        try:
+            dt = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            return f"{dt.day} {dt.strftime('%b %Y')}"
+        except ValueError:
+            pass
+
+    # Vietnamese: "18 tháng 11, 2022" or "18 tháng 11 năm 2022"
+    m = re.match(r'^(\d{1,2})\s+tháng\s+(\d{1,2})(?:,?\s*(?:năm\s+)?)(\d{4})', s, re.IGNORECASE)
+    if m:
+        try:
+            dt = date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+            return f"{dt.day} {dt.strftime('%b %Y')}"
+        except ValueError:
+            pass
+
+    # Day Month Year (e.g. "18 Nov 2022", "18 de noviembre de 2022", "18 December 2026")
+    m = re.match(r'^(\d{1,2})\s*(?:de\s+|th\s+)?([A-Za-zÀ-ÿ\.]+)\s*(?:de\s+|,?\s*)(\d{4})', s)
+    if m:
+        mon = _MONTH_MAP.get(m.group(2).rstrip('.').lower())
+        if mon:
+            try:
+                dt = date(int(m.group(3)), mon, int(m.group(1)))
+                return f"{dt.day} {dt.strftime('%b %Y')}"
+            except ValueError:
+                pass
+
+    # Month Day, Year (e.g. "November 18, 2022", "Dec 18, 2026")
+    m = re.match(r'^([A-Za-zÀ-ÿ\.]+)\s+(\d{1,2}),?\s+(\d{4})', s)
+    if m:
+        mon = _MONTH_MAP.get(m.group(1).rstrip('.').lower())
+        if mon:
+            try:
+                dt = date(int(m.group(3)), mon, int(m.group(2)))
+                return f"{dt.day} {dt.strftime('%b %Y')}"
+            except ValueError:
+                pass
+
+    # Month Year only (e.g. "November 2022", "noviembre de 2022", "Tháng 11 năm 2022")
+    m = re.match(r'^tháng\s+(\d{1,2})\s*(?:năm\s+|,?\s*)(\d{4})', s, re.IGNORECASE)
+    if m:
+        try:
+            dt = date(int(m.group(2)), int(m.group(1)), 1)
+            return dt.strftime('%b %Y')
+        except ValueError:
+            pass
+
+    m = re.match(r'^([A-Za-zÀ-ÿ\.]+)\s+(?:de\s+)?(\d{4})$', s)
+    if m:
+        mon = _MONTH_MAP.get(m.group(1).rstrip('.').lower())
+        if mon:
+            try:
+                dt = date(int(m.group(2)), mon, 1)
+                return dt.strftime('%b %Y')
+            except ValueError:
+                pass
+
+    return s[:40]
+
+
+def _normalize_netflix_plan_name(raw):
+    if not raw:
+        return ""
+    s = _decode_netflix_escapes(str(raw)).strip()
+    if not s:
+        return ""
+    low = s.lower()
+    has_ads_localized = any(k in low for k in (
+        "with ads", "con anuncios", "com anúncios", "avec pub", "mit werbung",
+        "con pubblicità", "có quảng cáo", "reklamlı", "広告つき", "광고형",
+    ))
+    no_ads = any(k in low for k in ("no ads", "without ads", "sin anuncios", "sem anúncios", "sans pub", "không quảng cáo"))
+    if any(k in low for k in ("premium", "prémium", "cao cấp", "ultra hd", "uhd")):
+        return "Premium"
+    if any(k in low for k in ("standard", "estándar", "estandar", "padrão", "padrao", "tiêu chuẩn")):
+        if (has_ads_localized or "ads" in low) and not no_ads:
+            return "Standard with Ads"
+        return "Standard"
+    if any(k in low for k in ("basic", "básico", "basico", "basis", "cơ bản")):
+        return "Basic"
+    if any(k in low for k in ("mobile", "móvil", "movil", "celular", "di động")):
+        return "Mobile"
+    return normalize_plan(s)
+
+
+def _country_code_to_name(code):
+    if not code:
+        return ""
+    c = str(code).strip()
+    if len(c) == 2 and c.isalpha():
+        return _COUNTRY_NAMES.get(c.upper(), c.upper())
+    return c
+
+
+def _iter_nested_dicts(obj, max_nodes=8000):
+    stack = [obj]
+    seen = 0
+    while stack and seen < max_nodes:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            seen += 1
+            yield cur
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for item in cur:
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+
+
+def _extract_first_scalar(obj, keys):
+    for d in _iter_nested_dicts(obj):
+        for k in keys:
+            if k in d and d[k] is not None:
+                val = d[k]
+                if isinstance(val, dict) and "value" in val:
+                    val = val["value"]
+                if isinstance(val, (str, int, float)) and str(val).strip():
+                    return val
+    return None
+
+
+def _format_payment_entry(raw_brand, raw_digits="", cc_count=0):
+    brand_key = re.sub(r'[\s\-_]+', ' ', (raw_brand or '').strip().upper())
+    brand_underscore = brand_key.replace(' ', '_')
+    digits_match = re.search(r'(\d{4})\s*$', str(raw_digits or '').strip())
+    last4 = digits_match.group(1) if digits_match else ""
+
+    if brand_key in _CARD_BRAND_LABELS:
+        label = _CARD_BRAND_LABELS[brand_key]
+        count = max(1, cc_count)
+        if last4:
+            return f"{label} - {last4} ( {count} CC )"
+        return f"{label} ( {count} CC )"
+
+    if brand_key in _NON_CARD_PAYMENT_LABELS or brand_underscore in _NON_CARD_PAYMENT_LABELS:
+        label = _NON_CARD_PAYMENT_LABELS.get(brand_key) or _NON_CARD_PAYMENT_LABELS.get(brand_underscore)
+        if last4:
+            return f"{label} - {last4}"
+        return label
+
+    if brand_key in ("CC", "CREDIT", "CREDIT CARD", "DEBIT", "DEBIT CARD", "CARD"):
+        count = max(1, cc_count)
+        if last4:
+            return f"CARD - {last4} ( {count} CC )"
+        return f"CARD ( {count} CC )"
+
+    if raw_brand and last4:
+        return f"{raw_brand.strip().upper()} - {last4}"
+    return (raw_brand or "").strip()
+
+
+def _extract_payment_from_sources(json_objs, html_text, body_text, dom_hints):
+    cards = []
+    other_methods = []
+    seen_entries = set()
+
+    def collect_method(entry):
+        if not isinstance(entry, dict):
+            return
+        brand = ""
+        for k in ("mopType", "cardType", "brand", "paymentType", "paymentOptionType", "type", "name", "displayName"):
+            v = entry.get(k)
+            if isinstance(v, dict) and "value" in v:
+                v = v["value"]
+            if isinstance(v, str) and v.strip():
+                brand = v.strip()
+                break
+        digits = ""
+        for k in ("lastFour", "last4", "displayText", "maskedAccountNumber", "accountNumber", "cardNumber", "summary"):
+            v = entry.get(k)
+            if isinstance(v, dict) and "value" in v:
+                v = v["value"]
+            if isinstance(v, str) and re.search(r'\d{4}', v):
+                digits = v.strip()
+                break
+        if not brand and digits:
+            brand_m = re.search(
+                r'\b(VISA|MASTERCARD|MASTER\s*CARD|AMEX|AMERICAN\s*EXPRESS|DISCOVER|JCB|DINERS|PAYPAL)\b',
+                digits,
+                re.IGNORECASE,
+            )
+            if brand_m:
+                brand = brand_m.group(1)
+        if not brand:
+            return
+        norm_key = re.sub(r'[\s\-_]+', ' ', brand.upper())
+        sig = (norm_key, digits[-4:] if len(digits) >= 4 else digits)
+        if sig in seen_entries:
+            return
+        seen_entries.add(sig)
+        if norm_key in _CARD_BRAND_LABELS or norm_key in ("CC", "CREDIT", "CREDIT CARD", "DEBIT", "DEBIT CARD", "CARD"):
+            cards.append((brand, digits))
+        elif norm_key in _NON_CARD_PAYMENT_LABELS or norm_key.replace(' ', '_') in _NON_CARD_PAYMENT_LABELS:
+            other_methods.append((brand, digits))
+
+    for obj in json_objs:
+        for d in _iter_nested_dicts(obj):
+            for list_key in ("paymentMethods", "mops", "billingMethods", "paymentOptions"):
+                if isinstance(d.get(list_key), list):
+                    for item in d[list_key]:
+                        collect_method(item)
+            for single_key in ("paymentMethod", "currentPaymentMethod", "primaryPaymentMethod", "mop"):
+                if isinstance(d.get(single_key), dict):
+                    collect_method(d[single_key])
+            if any(k in d for k in ("mopType", "cardType", "lastFour", "last4")):
+                collect_method(d)
+
+    if cards:
+        return _format_payment_entry(cards[0][0], cards[0][1], cc_count=len(cards))
+    if other_methods:
+        return _format_payment_entry(other_methods[0][0], other_methods[0][1], cc_count=0)
+
+    # Fallback: DOM payment hints or visible body text
+    search_texts = []
+    if isinstance(dom_hints, dict):
+        if dom_hints.get("payment_text"):
+            search_texts.append(str(dom_hints["payment_text"]))
+        if dom_hints.get("payment_brands"):
+            for b in dom_hints["payment_brands"]:
+                search_texts.append(str(b))
+    if body_text:
+        search_texts.append(body_text)
+    combined = "\n".join(search_texts)
+
+    card_pattern = re.compile(
+        r'\b(VISA|MASTERCARD|MASTER\s*CARD|AMEX|AMERICAN\s*EXPRESS|DISCOVER|JCB|DINERS)\b'
+        r'[^\n]{0,45}?(?:[•*xX·\.\-]{2,}\s*|\bending\s+in\s+|\bterminada\s+en\s+|\bđuôi\s+)(\d{4})\b',
+        re.IGNORECASE,
+    )
+    matches = card_pattern.findall(combined)
+    if matches:
+        unique_cards = list(dict.fromkeys((m[0].upper(), m[1]) for m in matches))
+        return _format_payment_entry(unique_cards[0][0], unique_cards[0][1], cc_count=len(unique_cards))
+
+    # Card brand via img alt + masked digits anywhere near payment
+    if isinstance(dom_hints, dict) and dom_hints.get("payment_brands"):
+        digits_m = re.search(r'[•*·]{3,}\s*(\d{4})\b', combined)
+        for raw_b in dom_hints["payment_brands"]:
+            norm_b = re.sub(r'[\s\-_]+', ' ', str(raw_b).strip().upper())
+            if norm_b in _CARD_BRAND_LABELS:
+                return _format_payment_entry(norm_b, digits_m.group(1) if digits_m else "", cc_count=1)
+            if norm_b in _NON_CARD_PAYMENT_LABELS or norm_b.replace(' ', '_') in _NON_CARD_PAYMENT_LABELS:
+                return _format_payment_entry(norm_b, digits_m.group(1) if digits_m else "", cc_count=0)
+
+    # Non-card payment text fallback (PayPal, Gift Card, Apple, Google Play)
+    non_card_m = re.search(r'\b(PayPal|Gift\s*Card|Direct\s*Debit|Apple\s*Billing|Google\s*Play|iDEAL)\b', combined, re.IGNORECASE)
+    if non_card_m:
+        return _format_payment_entry(non_card_m.group(1), "", cc_count=0)
+
+    return ""
+
+
+def _extract_profiles_from_sources(json_objs, html_text, dom_hints):
+    profiles = []
+    seen = set()
+
+    def add_profile(name):
+        if not isinstance(name, str):
+            return
+        cleaned = _decode_netflix_escapes(name).strip()
+        if not cleaned or len(cleaned) > 50:
+            return
+        if cleaned.lower() in _IGNORED_PROFILE_NAMES:
+            return
+        if cleaned.lower() not in seen:
+            seen.add(cleaned.lower())
+            profiles.append(cleaned)
+
+    for obj in json_objs:
+        for d in _iter_nested_dicts(obj):
+            if "profileName" in d:
+                val = d["profileName"]
+                if isinstance(val, dict) and "value" in val:
+                    val = val["value"]
+                add_profile(val)
+            if isinstance(d.get("profiles"), list):
+                for item in d["profiles"]:
+                    if isinstance(item, dict):
+                        add_profile(item.get("profileName") or item.get("name"))
+            elif isinstance(d.get("profiles"), dict):
+                for item in d["profiles"].values():
+                    if isinstance(item, dict):
+                        summary = item.get("summary")
+                        if isinstance(summary, dict):
+                            val = summary.get("value") if isinstance(summary.get("value"), dict) else summary
+                            add_profile(val.get("profileName") or val.get("name"))
+                        add_profile(item.get("profileName") or item.get("name"))
+
+    if not profiles and html_text:
+        for m in re.finditer(r'"profileName"\s*:\s*"([^"\\]{1,60}(?:\\.[^"\\]{0,20})*)"', html_text):
+            add_profile(m.group(1))
+
+    if isinstance(dom_hints, dict) and isinstance(dom_hints.get("profiles"), list):
+        for p in dom_hints["profiles"]:
+            add_profile(p)
+
+    return profiles
+
+
+def extract_netflix_account_info(html="", body_text="", runtime_json=None, dom_hints=None, status_code="LIVE"):
+    """Trích xuất thông tin chi tiết tài khoản Netflix từ runtime JSON, HTML và nội dung trang."""
+    status_map = {
+        "LIVE": "Active",
+        "EXPIRED": "Expired / On Hold",
+        "DEAD": "Dead",
+        "UNKNOWN": "Unknown",
+    }
+    info = {
+        "status": status_map.get(status_code, "Unknown"),
+        "region": "",
+        "member_since": "",
+        "plan": "",
+        "payment": "",
+        "next_billing": "",
+        "profiles": [],
+        "email": "",
+    }
+
+    json_objs = []
+    if isinstance(runtime_json, dict):
+        json_objs.append(runtime_json)
+    elif isinstance(runtime_json, str) and runtime_json.strip():
+        try:
+            parsed_rt = json.loads(runtime_json)
+            if isinstance(parsed_rt, dict):
+                json_objs.append(parsed_rt)
+        except Exception:
+            pass
+
+    decoded_html = _decode_netflix_escapes(html or "")
+
+    # Region
+    region_code = _extract_first_scalar(json_objs, ("countryOfSignup", "signupCountry", "currentCountry", "geoCountry"))
+    if not region_code and decoded_html:
+        m = re.search(r'"(?:countryOfSignup|signupCountry|currentCountry|geoCountry)"\s*:\s*"([A-Z]{2})"', decoded_html)
+        if m:
+            region_code = m.group(1)
+    if region_code:
+        info["region"] = _country_code_to_name(region_code)
+
+    # Member Since
+    ms_val = _extract_first_scalar(json_objs, ("memberSince", "memberSinceDate", "membershipSince", "formattedMemberSince"))
+    if not ms_val and decoded_html:
+        m = re.search(r'"(?:memberSince|memberSinceDate|membershipSince|formattedMemberSince)"\s*:\s*"([^"]{3,50})"', decoded_html)
+        if m:
+            ms_val = m.group(1)
+    if not ms_val and body_text:
+        m = re.search(
+            r'(?:member\s+since|thành\s+viên\s+từ|miembro\s+desde|membre\s+depuis|mitglied\s+seit|membro\s+desde|membro\s+dal)\s*[:\-]?\s*([^\n|]{3,40})',
+            body_text,
+            re.IGNORECASE,
+        )
+        if m:
+            ms_val = m.group(1).strip()
+    if ms_val:
+        info["member_since"] = _format_netflix_date(ms_val)
+
+    # Plan
+    plan_val = _extract_first_scalar(json_objs, ("localizedPlanName", "planName", "currentPlanName", "planTitle"))
+    if not plan_val and decoded_html:
+        m = re.search(r'"(?:localizedPlanName|planName|currentPlanName)"\s*:\s*"([^"]{2,60})"', decoded_html)
+        if m:
+            plan_val = m.group(1)
+    if not plan_val and isinstance(dom_hints, dict) and dom_hints.get("plan_text"):
+        plan_val = dom_hints["plan_text"]
+    if not plan_val and body_text:
+        m = re.search(
+            r'\b(Standard\s+with\s+ads|Estándar\s+con\s+anuncios|Tiêu\s+chuẩn\s+có\s+quảng\s+cáo|'
+            r'Premium|Standard|Estándar|Tiêu\s+chuẩn|Basic|Básico|Cơ\s+bản|Mobile|Di\s+động)\b',
+            body_text,
+            re.IGNORECASE,
+        )
+        if m:
+            plan_val = m.group(1)
+    if plan_val:
+        normalized = _normalize_netflix_plan_name(plan_val)
+        if normalized and normalized != "Unknown Plan":
+            info["plan"] = normalized
+
+    # Payment
+    info["payment"] = _extract_payment_from_sources(json_objs, decoded_html, body_text or "", dom_hints)
+
+    # Next Billing
+    nb_val = _extract_first_scalar(json_objs, ("nextBillingDate", "formattedNextBillingDate", "nextPaymentDate", "nextChargeDate"))
+    if not nb_val and decoded_html:
+        m = re.search(r'"(?:nextBillingDate|formattedNextBillingDate|nextPaymentDate|nextChargeDate)"\s*:\s*"([^"]{3,50})"', decoded_html)
+        if m:
+            nb_val = m.group(1)
+    if not nb_val and body_text:
+        m = re.search(
+            r'(?:next\s+(?:billing\s+date|payment(?:\s+date)?)|ngày\s+thanh\s+toán\s+tiếp\s+theo|'
+            r'khoản\s+thanh\s+toán\s+tiếp\s+theo|próximo\s+pago|próxima\s+fecha\s+de\s+facturación|'
+            r'prochaine\s+date\s+de\s+facturation|nächster\s+abrechnungstermin)\s*[:\-]?\s*([^\n|]{4,40})',
+            body_text,
+            re.IGNORECASE,
+        )
+        if m:
+            nb_val = m.group(1).strip()
+    if nb_val:
+        info["next_billing"] = _format_netflix_date(nb_val)
+
+    # Profiles
+    info["profiles"] = _extract_profiles_from_sources(json_objs, decoded_html, dom_hints)
+
+    # Email
+    email_val = _extract_first_scalar(json_objs, ("emailAddress", "accountEmail", "userEmail", "email"))
+    if isinstance(email_val, str):
+        email_val = _decode_netflix_escapes(email_val).strip()
+        if not _EMAIL_RE.match(email_val) or email_val.lower().endswith("@netflix.com"):
+            email_val = ""
+    else:
+        email_val = ""
+    if not email_val and decoded_html:
+        m = re.search(r'"(?:emailAddress|accountEmail|userEmail)"\s*:\s*"([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})"', decoded_html)
+        if m and not m.group(1).lower().endswith("@netflix.com"):
+            email_val = m.group(1)
+    if not email_val and isinstance(dom_hints, dict) and dom_hints.get("email"):
+        cand = str(dom_hints["email"]).strip()
+        if _EMAIL_RE.match(cand) and not cand.lower().endswith("@netflix.com"):
+            email_val = cand
+    if not email_val and body_text:
+        for m in re.finditer(r'\b([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b', body_text):
+            if not m.group(1).lower().endswith("@netflix.com"):
+                email_val = m.group(1)
+                break
+    info["email"] = email_val
+
+    return info
+
+
+def merge_account_info(base, extra):
+    merged = dict(base or {})
+    if not isinstance(extra, dict):
+        return merged
+    for key in ("status", "region", "member_since", "plan", "payment", "next_billing", "email"):
+        if not merged.get(key) and extra.get(key):
+            merged[key] = extra[key]
+    if not merged.get("profiles") and extra.get("profiles"):
+        merged["profiles"] = list(extra["profiles"])
+    return merged
+
+
+def format_account_info_text(info, fallback_email=""):
+    if not isinstance(info, dict) or not info:
+        return ""
+    profiles = info.get("profiles") or []
+    if isinstance(profiles, list):
+        profiles_str = ", ".join(str(p).strip() for p in profiles if str(p).strip())
+    else:
+        profiles_str = str(profiles).strip()
+
+    lines = [
+        f"Status: {info.get('status') or 'N/A'}",
+        f"Region: {info.get('region') or 'N/A'}",
+        f"Member Since: {info.get('member_since') or 'N/A'}",
+        f"Plan: {info.get('plan') or 'N/A'}",
+        f"Payment: {info.get('payment') or 'N/A'}",
+        f"Next Billing: {info.get('next_billing') or 'N/A'}",
+        f"Profiles: {profiles_str or 'N/A'}",
+        f"Email: {info.get('email') or fallback_email or 'N/A'}",
+    ]
+    return "\n".join(lines)
+
+
+def _read_page_snapshot(page):
+    """Đọc HTML, body text, runtime JS context và DOM hints an toàn từ trang Playwright."""
+    html = ""
+    raw_body = ""
+    runtime_json = None
+    dom_hints = {}
+    try:
+        candidate_html = page.content()
+        if isinstance(candidate_html, str):
+            html = candidate_html
+    except Exception:
+        pass
+    try:
+        candidate_body = page.inner_text("body")
+        if isinstance(candidate_body, str):
+            raw_body = candidate_body
+    except Exception:
+        pass
+    try:
+        evaluated = page.evaluate("""() => {
+            const out = { runtime: null, dom: { profiles: [], payment_brands: [], payment_text: '', plan_text: '', email: '' } };
+            try {
+                if (window.netflix) {
+                    out.runtime = {
+                        reactContext: window.netflix.reactContext || null,
+                        falcorCache: window.netflix.falcorCache || null,
+                    };
+                }
+            } catch (e) {}
+            try {
+                const profileEls = document.querySelectorAll(
+                    '[data-uia="profile-name"], [data-uia="account-profile-name"], .profile-name, li.single-profile h3, [data-uia*="profile-list"] button span'
+                );
+                profileEls.forEach(el => {
+                    const t = (el.textContent || '').trim();
+                    if (t && t.length <= 50) out.dom.profiles.push(t);
+                });
+                const emailEl = document.querySelector('[data-uia="account-email"], [data-uia*="email"]');
+                if (emailEl) out.dom.email = (emailEl.textContent || '').trim();
+                const planEl = document.querySelector('[data-uia*="plan-label"], [data-uia*="plan-name"], [data-uia*="membership-plan"]');
+                if (planEl) out.dom.plan_text = (planEl.textContent || '').trim();
+                const payEl = document.querySelector('[data-uia*="payment"], [data-uia*="mop"]');
+                if (payEl) out.dom.payment_text = (payEl.textContent || '').trim();
+                document.querySelectorAll('img[alt]').forEach(img => {
+                    const alt = (img.getAttribute('alt') || '').trim();
+                    if (/^(visa|mastercard|master card|amex|american express|discover|jcb|diners|paypal)$/i.test(alt)) {
+                        out.dom.payment_brands.push(alt);
+                    }
+                });
+            } catch (e) {}
+            return out;
+        }""")
+        if isinstance(evaluated, dict):
+            runtime_json = evaluated.get("runtime")
+            if isinstance(evaluated.get("dom"), dict):
+                dom_hints = evaluated["dom"]
+    except Exception:
+        pass
+    return html, raw_body, runtime_json, dom_hints
+
+
+def _collect_netflix_account_info(page, status_code):
+    html, raw_body, runtime_json, dom_hints = _read_page_snapshot(page)
+    info = extract_netflix_account_info(
+        html=html,
+        body_text=raw_body,
+        runtime_json=runtime_json,
+        dom_hints=dom_hints,
+        status_code=status_code,
+    )
+
+    # Nếu đang có HTML thật (không phải mock) và trang /account mới ẩn bớt mục sang trang con, đọc thêm nhanh
+    if not (isinstance(html, str) and len(html) > 100):
+        return info
+
+    subpages = []
+    if not all(info.get(k) for k in ("plan", "payment", "next_billing", "member_since")):
+        subpages.append("https://www.netflix.com/account/membership")
+    if not info.get("profiles"):
+        subpages.append("https://www.netflix.com/account/profiles")
+    if not info.get("email"):
+        subpages.append("https://www.netflix.com/account/security")
+
+    for url in subpages:
+        try:
+            resp = page.goto(url, wait_until="domcontentloaded", timeout=15000)
+            time.sleep(1.5)
+            if resp and resp.ok and "login" not in (page.url or "").lower():
+                sub_html, sub_body, sub_rt, sub_dom = _read_page_snapshot(page)
+                extra = extract_netflix_account_info(
+                    html=sub_html,
+                    body_text=sub_body,
+                    runtime_json=sub_rt,
+                    dom_hints=sub_dom,
+                    status_code=status_code,
+                )
+                info = merge_account_info(info, extra)
+        except Exception:
+            continue
+
+    return info
+
+
 def check_netflix_cookie_live(cookie_text):
+    _last_check_details.info = None
     cookies = convert_cookies_for_playwright(parse_cookie_blob(cookie_text))
     if not cookies:
         return 'DEAD', "Cookie rỗng hoặc sai định dạng."
@@ -748,7 +1488,11 @@ def check_netflix_cookie_live(cookie_text):
             browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
             try:
                 stage = 'setup'
-                context = browser.new_context(viewport={"width": 1400, "height": 900})
+                context = browser.new_context(
+                    viewport={"width": 1400, "height": 900},
+                    locale="en-US",
+                    extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+                )
                 context.add_cookies(cookies)
                 page = context.new_page()
 
@@ -780,6 +1524,10 @@ def check_netflix_cookie_live(cookie_text):
                     "결제를 처리할 수 없습니다", "भुगतान को प्रोसेस नहीं", "לא הצלחנו לעבד את התשלום",
                 )
                 if any(signal in body for signal in inactive_signals):
+                    try:
+                        _last_check_details.info = _collect_netflix_account_info(page, 'EXPIRED')
+                    except Exception:
+                        _last_check_details.info = None
                     return 'EXPIRED', "Netflix báo gói đã hết hạn, tạm ngưng hoặc có lỗi thanh toán."
 
                 if 'youraccount' in path or 'account' in path:
@@ -791,6 +1539,10 @@ def check_netflix_cookie_live(cookie_text):
                                               'a[href*="/account/membership/plan" i], '
                                               'a[href*="/changeplan" i]').all()
                     if any(signal in body for signal in active_signals) or any(link.is_visible() for link in plan_links):
+                        try:
+                            _last_check_details.info = _collect_netflix_account_info(page, 'LIVE')
+                        except Exception:
+                            _last_check_details.info = None
                         return 'LIVE', "Cookie hoạt động và gói cước còn hiệu lực."
                 return 'UNKNOWN', "Chưa xác minh được trạng thái gói trên Netflix."
             finally:
@@ -1105,6 +1857,7 @@ def reset_vault(item_id):
     acc.assigned_to_user_id = None
     acc.assigned_at = None
     acc.next_recheck_at = None
+    acc.account_info = None
 
     db.session.commit()
     return jsonify({'success': True, 'message': f'Đã reset tài khoản {acc.email} về trạng thái chưa check.'})
@@ -1817,7 +2570,9 @@ def check_account(item_id):
         return jsonify({'success': False, 'message': 'Không tìm thấy tài khoản.'}), 404
 
     checked_cookies = acc.cookies
+    _last_check_details.info = None
     status_code, check_msg = check_netflix_cookie_live(checked_cookies)
+    account_info = getattr(_last_check_details, 'info', None)
     acc = db.session.get(AccountVault, item_id, populate_existing=True, with_for_update=True)
     if acc is None:
         return jsonify(success=False, message='Không tìm thấy tài khoản.'), 404
@@ -1825,6 +2580,8 @@ def check_account(item_id):
         return jsonify(success=False, message='Cookie đã thay đổi. Vui lòng kiểm tra lại.'), 409
 
     acc.record_check(status_code)
+    if account_info:
+        acc.record_account_info(account_info)
     if allocate and status_code == 'LIVE' and not acc.is_allocated:
         allocate_vault_account(acc)
         login_url = get_netflix_login_url(acc.cookies)
@@ -1957,7 +2714,9 @@ def fetch_account():
         for acc in candidates:
             candidate_id = acc.id
             check_started = time.perf_counter()
+            _last_check_details.info = None
             status_code, check_msg = check_netflix_cookie_live(acc.cookies)
+            account_info = getattr(_last_check_details, 'info', None)
             durations['check'] = durations.get('check', 0) + (time.perf_counter() - check_started)
             # Check ownership again after waiting for the external service.
             acc = (AccountVault.unassigned_candidates(plan).filter_by(id=candidate_id)
@@ -1966,6 +2725,8 @@ def fetch_account():
                 return jsonify(success=False, vault_checks=vault_checks,
                                message="Trạng thái kho đã thay đổi. Yêu cầu này chưa cấp tài khoản."), 409
             acc.record_check(status_code)
+            if account_info:
+                acc.record_account_info(account_info)
             if status_code == 'UNKNOWN':
                 db.session.commit()
                 if current_user.role == 'admin':

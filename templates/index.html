@@ -1027,14 +1027,16 @@
                             </tr>
                             {% else %}
                                 {% for acc in vault_accounts %}
-                                <tr id="vault-account-{{ acc.id }}" class="hover:bg-gray-50 bg-white vault-row" data-acc-id="{{ acc.id }}" data-allocated="{{ acc.is_allocated|tojson }}" data-result="{{ 'DEATH' if acc.is_unusable else acc.last_subscription_result or '' }}">
+                                {% set info = acc.parsed_account_info %}
+                                {% set info_text = acc.account_info_text %}
+                                <tr id="vault-account-{{ acc.id }}" class="hover:bg-gray-50 bg-white vault-row" data-acc-id="{{ acc.id }}" data-allocated="{{ acc.is_allocated|tojson }}" data-result="{{ 'DEATH' if acc.is_unusable else acc.last_subscription_result or '' }}" data-info-text="{{ info_text }}">
                                     <td class="p-4 pl-6">
                                         <div class="font-bold text-gray-900 text-sm">{{ acc.email }}</div>
                                         <div class="text-xs text-red-500 font-mono mt-1">{{ acc.password }}</div>
                                     </td>
                                     <td class="p-4 text-center">
                                         {% set plan_lower = (acc.plan or '')|lower %}
-                                        <span class="px-2.5 py-1 rounded-md text-xs font-bold border whitespace-nowrap {{ 'bg-purple-100 text-purple-700 border-purple-200' if 'premium' in plan_lower else 'bg-amber-100 text-amber-700 border-amber-200' if ('ads' in plan_lower and 'no ads' not in plan_lower and 'without ads' not in plan_lower) else 'bg-blue-50 text-blue-700 border-blue-200' if 'standard' in plan_lower else 'bg-gray-100 text-gray-600 border-gray-200' }}">{{ acc.plan or '—' }}</span>
+                                        <span id="vault-plan-{{ acc.id }}" class="px-2.5 py-1 rounded-md text-xs font-bold border whitespace-nowrap {{ 'bg-purple-100 text-purple-700 border-purple-200' if 'premium' in plan_lower else 'bg-amber-100 text-amber-700 border-amber-200' if ('ads' in plan_lower and 'no ads' not in plan_lower and 'without ads' not in plan_lower) else 'bg-blue-50 text-blue-700 border-blue-200' if 'standard' in plan_lower else 'bg-gray-100 text-gray-600 border-gray-200' }}">{{ acc.plan or '—' }}</span>
                                     </td>
                                     <td class="p-4">
                                         {% set cookies = acc.cookies or '' %}
@@ -1043,7 +1045,14 @@
                                     <td class="p-4 text-center">
                                         <span id="vault-allocation-{{ acc.id }}" class="whitespace-nowrap rounded-full px-2 py-1 text-xs font-bold {{ 'bg-red-100 text-red-800' if acc.is_unusable else 'bg-teal-100 text-teal-800' if acc.is_allocated else 'bg-gray-100 text-gray-600' }}">{{ acc.allocation_label }}</span>
                                     </td>
-                                    <td class="p-4 text-center text-xs {{ 'font-bold text-green-700' if acc.last_subscription_result == 'LIVE' else '' }}" id="vault-subscription-{{ acc.id }}">{{ acc.subscription_label }}</td>
+                                    <td class="p-4 text-center text-xs">
+                                        <div id="vault-subscription-{{ acc.id }}" class="{{ 'font-bold text-green-700' if acc.last_subscription_result == 'LIVE' else '' }}">{{ acc.subscription_label }}</div>
+                                        <div id="vault-meta-{{ acc.id }}" class="text-[11px] text-gray-500 mt-0.5 {% if not info %}hidden{% endif %}">
+                                            {% if info %}
+                                                {{ [info.get('region'), info.get('next_billing')]|select|join(' · ') }}
+                                            {% endif %}
+                                        </div>
+                                    </td>
                                     <td class="p-4 text-center">
                                         {% if acc.next_recheck_at %}
                                             {% if acc.days_until_resend == 0 %}
@@ -1064,11 +1073,17 @@
                                         {% endif %}
                                     </td>
 
-                                    <td class="p-4 text-center">
+                                    <td class="p-4 text-center whitespace-nowrap">
                                         <button type="button" onclick="checkAccountNow({{ acc.id }}, this)"
                                                 class="text-teal-600 hover:bg-teal-50 p-2 rounded-lg transition-colors border border-transparent hover:border-teal-200"
                                                 title="Kiểm tra và lấy tài khoản" aria-label="Kiểm tra và lấy tài khoản">
                                             <i class="fas fa-play-circle text-lg"></i>
+                                        </button>
+
+                                        <button type="button" id="vault-info-btn-{{ acc.id }}" onclick="inspectVaultAccountInfo({{ acc.id }}, this)"
+                                                class="{{ 'text-indigo-600 bg-indigo-50 border-indigo-200' if info_text else 'text-indigo-500 border-transparent' }} hover:bg-indigo-50 p-2 rounded-lg transition-colors border hover:border-indigo-200 ml-1"
+                                                title="{{ 'Xem thông tin chi tiết tài khoản' if info_text else 'Kiểm tra & xem thông tin chi tiết' }}" aria-label="Thông tin chi tiết tài khoản">
+                                            <i class="fas fa-circle-info text-base"></i>
                                         </button>
 
                                         <button onclick="resetVaultAccount({{ acc.id }})"
@@ -1209,8 +1224,8 @@
         </div>
     </div>
 
-    <div id="modalFetchAccount" class="fixed inset-0 bg-black/60 hidden backdrop-blur-sm z-50 flex items-center justify-center">
-        <div class="bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 relative">
+    <div id="modalFetchAccount" class="fixed inset-0 bg-black/60 hidden backdrop-blur-sm z-50 flex items-center justify-center p-4">
+        <div class="bg-white rounded-2xl shadow-2xl w-full max-w-lg p-6 relative max-h-[90vh] overflow-y-auto">
             <button onclick="document.getElementById('modalFetchAccount').classList.add('hidden')" class="absolute top-4 right-4 text-gray-400 hover:text-red-500 transition-colors">
                 <i class="fas fa-times text-xl"></i>
             </button>
@@ -1263,6 +1278,16 @@
                     </div>
                 </div>
 
+                <div id="fetch_account_info_container" class="hidden">
+                    <div class="flex items-center justify-between mb-1">
+                        <label class="text-xs font-bold text-gray-600">Thông tin tài khoản Netflix</label>
+                        <button type="button" onclick="copyToClipboard('fetch_account_info')" class="text-xs font-bold text-indigo-600 hover:text-indigo-800 flex items-center gap-1">
+                            <i class="far fa-copy"></i> Copy thông tin
+                        </button>
+                    </div>
+                    <textarea id="fetch_account_info" rows="8" readonly class="w-full border border-indigo-100 bg-indigo-50/40 rounded-lg px-3 py-2 text-xs font-mono text-gray-800 leading-relaxed focus:outline-none"></textarea>
+                </div>
+
                 <div>
                     <label class="text-xs font-bold text-gray-600 mb-1 block">Người nhận / Ghi chú</label>
                     <input type="text" id="fetch_assigned_to" placeholder="Ví dụ: Khách A / Admin B" class="w-full border border-gray-200 bg-white rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-teal-400">
@@ -1276,6 +1301,35 @@
                 <button onclick="useFetchedAccount()" class="w-2/3 bg-teal-600 hover:bg-teal-700 text-white py-2.5 rounded-lg font-bold shadow-md transition-all">
                     Sử dụng Acc này
                 </button>
+            </div>
+        </div>
+    </div>
+
+    <div id="modalAccountInfo" class="fixed inset-0 bg-black/60 hidden backdrop-blur-sm z-50 flex items-center justify-center p-4">
+        <div class="bg-white rounded-2xl shadow-2xl w-full max-w-lg p-6 relative">
+            <button type="button" onclick="closeAccountInfoModal()" class="absolute top-4 right-4 text-gray-400 hover:text-red-500 transition-colors" aria-label="Đóng">
+                <i class="fas fa-times text-xl"></i>
+            </button>
+            <h3 class="text-lg font-bold text-indigo-800 flex items-center gap-2 mb-1">
+                <i class="fas fa-circle-info text-indigo-600"></i> Thông tin chi tiết tài khoản
+            </h3>
+            <p class="text-xs text-gray-500 mb-4">Dữ liệu trích xuất trực tiếp từ Netflix khi kiểm tra cookie.</p>
+
+            <input type="hidden" id="account_info_modal_id">
+            <textarea id="account_info_modal_text" rows="9" readonly class="w-full border border-gray-200 bg-gray-50 rounded-xl px-4 py-3 text-xs font-mono text-gray-800 leading-relaxed focus:outline-none"></textarea>
+
+            <div class="mt-5 flex justify-between items-center gap-2">
+                <button type="button" id="btn-recheck-account-info" onclick="recheckAccountInfoFromModal()" class="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 px-4 py-2 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5">
+                    <i class="fas fa-rotate"></i> Kiểm tra lại
+                </button>
+                <div class="flex gap-2">
+                    <button type="button" onclick="copyToClipboard('account_info_modal_text')" class="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg text-xs font-bold shadow-sm transition-all flex items-center gap-1.5">
+                        <i class="far fa-copy"></i> Copy thông tin
+                    </button>
+                    <button type="button" onclick="closeAccountInfoModal()" class="bg-gray-100 hover:bg-gray-200 text-gray-700 px-4 py-2 rounded-lg text-xs font-bold transition-all">
+                        Đóng
+                    </button>
+                </div>
             </div>
         </div>
     </div>
@@ -2067,6 +2121,38 @@
                 subscription.textContent = account.subscription_label;
                 subscription.classList.toggle('font-bold', live);
                 subscription.classList.toggle('text-green-700', live);
+
+                if (account.plan) {
+                    const planBadge = document.getElementById('vault-plan-' + account.id);
+                    if (planBadge) {
+                        const lowerPlan = account.plan.toLowerCase();
+                        const isPremium = lowerPlan.includes('premium');
+                        const isStandardAds = lowerPlan.includes('ads') && !lowerPlan.includes('no ads') && !lowerPlan.includes('without ads');
+                        planBadge.textContent = account.plan;
+                        planBadge.className = 'px-2.5 py-1 rounded-md text-xs font-bold border whitespace-nowrap ' + (
+                            isPremium ? 'bg-purple-100 text-purple-700 border-purple-200'
+                                : isStandardAds ? 'bg-amber-100 text-amber-700 border-amber-200'
+                                    : lowerPlan.includes('standard') ? 'bg-blue-50 text-blue-700 border-blue-200'
+                                        : 'bg-gray-100 text-gray-600 border-gray-200'
+                        );
+                    }
+                }
+
+                if (account.account_info_text !== undefined) {
+                    row.dataset.infoText = account.account_info_text || '';
+                    const metaEl = document.getElementById('vault-meta-' + account.id);
+                    const info = account.account_info || {};
+                    const metaParts = [info.region, info.next_billing].filter(Boolean);
+                    if (metaEl) {
+                        metaEl.textContent = metaParts.join(' · ');
+                        metaEl.classList.toggle('hidden', metaParts.length === 0);
+                    }
+                    const infoBtn = document.getElementById('vault-info-btn-' + account.id);
+                    if (infoBtn && account.account_info_text) {
+                        infoBtn.classList.add('text-indigo-600', 'bg-indigo-50', 'border-indigo-200');
+                        infoBtn.title = 'Xem thông tin chi tiết tài khoản';
+                    }
+                }
             }
             filterVaultAccounts();
         }
@@ -2079,7 +2165,67 @@
             document.getElementById('fetch_assigned_to').value = '';
             document.getElementById('fetch_login_url').value = login_url || '';
             document.getElementById('fetch_login_url_container').classList.toggle('hidden', !login_url);
+            const infoText = account.account_info_text || '';
+            document.getElementById('fetch_account_info').value = infoText;
+            document.getElementById('fetch_account_info_container').classList.toggle('hidden', !infoText);
             document.getElementById('modalFetchAccount').classList.remove('hidden');
+        }
+
+        function openAccountInfoModal(id, infoText) {
+            document.getElementById('account_info_modal_id').value = id || '';
+            document.getElementById('account_info_modal_text').value = infoText || '';
+            document.getElementById('modalAccountInfo').classList.remove('hidden');
+        }
+
+        function closeAccountInfoModal() {
+            document.getElementById('modalAccountInfo').classList.add('hidden');
+        }
+
+        async function fetchAndShowAccountInfo(id, triggerBtn) {
+            if (vaultCheckRunning || fetchingAccount) return;
+            vaultCheckRunning = true;
+            const originalHTML = triggerBtn ? triggerBtn.innerHTML : '';
+            if (triggerBtn) {
+                triggerBtn.disabled = true;
+                triggerBtn.innerHTML = '<i class="fas fa-spinner fa-spin" aria-hidden="true"></i>';
+            }
+            try {
+                const res = await fetch(`/check_account/${id}`, { method: 'POST' });
+                const data = await res.json();
+                updateVaultChecks([data.account]);
+                const infoText = data.account?.account_info_text || '';
+                if (infoText) {
+                    openAccountInfoModal(id, infoText);
+                } else {
+                    showToastMessage(data.message || 'Không đọc được thông tin chi tiết tài khoản.', 'warning');
+                }
+            } catch (err) {
+                console.error(err);
+                showToastMessage('Lỗi kết nối khi kiểm tra thông tin tài khoản.', 'warning');
+            } finally {
+                if (triggerBtn) {
+                    triggerBtn.innerHTML = originalHTML;
+                    triggerBtn.disabled = false;
+                }
+                vaultCheckRunning = false;
+            }
+        }
+
+        async function inspectVaultAccountInfo(id, btn) {
+            const row = document.getElementById('vault-account-' + id);
+            const existing = row ? (row.dataset.infoText || '').trim() : '';
+            if (existing) {
+                openAccountInfoModal(id, existing);
+                return;
+            }
+            await fetchAndShowAccountInfo(id, btn);
+        }
+
+        async function recheckAccountInfoFromModal() {
+            const id = document.getElementById('account_info_modal_id').value;
+            const btn = document.getElementById('btn-recheck-account-info');
+            if (!id) return;
+            await fetchAndShowAccountInfo(id, btn);
         }
 
         let fetchingAccount = false;
