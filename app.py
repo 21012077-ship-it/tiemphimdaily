@@ -1039,7 +1039,7 @@ def index():
 
     vault_accounts = AccountVault.query.order_by(AccountVault.id.desc()).all() if current_user.role == 'admin' else []
     
-    vault_stats = {'assigned': 0, 'unassigned': 0, 'premium': 0, 'standard': 0, 'live': 0, 'death': 0}
+    vault_stats = {'assigned': 0, 'unassigned': 0, 'premium': 0, 'standard': 0, 'standard_ads': 0, 'live': 0, 'death': 0}
     for acc in vault_accounts:
         if acc.is_unusable:
             vault_stats['death'] += 1
@@ -1047,11 +1047,14 @@ def index():
             vault_stats['assigned' if acc.is_allocated else 'unassigned'] += 1
         if acc.last_subscription_result == 'LIVE':
             vault_stats['live'] += 1
-        plan = (acc.plan or '').lower()
+        plan = (acc.plan or '').strip().lower()
         if 'premium' in plan:
             vault_stats['premium'] += 1
         elif 'standard' in plan:
-            vault_stats['standard'] += 1
+            if 'ads' in plan and 'no ads' not in plan and 'without ads' not in plan:
+                vault_stats['standard_ads'] += 1
+            else:
+                vault_stats['standard'] += 1
 
     my_fetched_accounts = AccountVault.query.filter_by(assigned_to_user_id=current_user.id).order_by(AccountVault.assigned_at.desc()).all() if current_user.role != 'admin' else []
     users = User.query.order_by(User.created_at.desc()).all() if current_user.role == 'admin' else []
@@ -1294,6 +1297,8 @@ def normalize_plan(plan_raw):
     if "premium" in p or p in ["pre", "premium no ads"] or "ultra hd" in p or "uhd" in p:
         return "Premium"
     if "standard" in p:
+        if "ads" in p and "no ads" not in p and "without ads" not in p:
+            return "Standard with Ads"
         return "Standard"
     if "basic" in p:
         return "Basic"
@@ -1822,8 +1827,10 @@ def check_account(item_id):
     acc.record_check(status_code)
     if allocate and status_code == 'LIVE' and not acc.is_allocated:
         allocate_vault_account(acc)
+        login_url = get_netflix_login_url(acc.cookies)
         return jsonify(success=True, allocated=True, message=f'Lấy tài khoản thành công. {check_msg}',
-                       account=format_vault_status(acc))
+                       account=format_vault_status(acc, include_secrets=True),
+                       login_url=login_url or '')
 
     db.session.commit()
     message = f"{check_msg} Cấp phát: {acc.allocation_label}."
@@ -1839,7 +1846,7 @@ def get_netflix_login_url(cookie_text):
     cookies_list = parse_cookie_blob(cookie_text)
     netflix_id = None
     for c in cookies_list:
-        if c.get("name") == "NetflixId":
+        if (c.get("name") or "").lower() == "netflixid":
             netflix_id = c.get("value")
             break
             

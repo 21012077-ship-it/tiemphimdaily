@@ -334,6 +334,64 @@ class AccessTests(unittest.TestCase):
                 m.AccountVault.query.filter(m.AccountVault.email.in_(addresses)).delete()
                 m.db.session.commit()
 
+    def test_row_check_and_allocate_converts_cookie_to_nftoken_login_url(self):
+        m = self.module
+        client = self.web.test_client()
+        client.post("/login", data={"username": "test-admin", "password": self.password})
+        sample_cookie = "NetflixId=v%3D3%26ct%3Dtest_token; SecureNetflixId=v%3D3%26mac%3Dtest_mac;"
+        email = "nftoken-row@example.invalid"
+        with self.web.app_context():
+            row = m.AccountVault(email=email, password="pw", plan="Standard", cookies=sample_cookie)
+            m.db.session.add(row)
+            m.db.session.commit()
+            row_id = row.id
+
+        try:
+            with patch.object(m, "check_netflix_cookie_live", return_value=("LIVE", "Gói còn hiệu lực")), patch.object(
+                m.requests, "get"
+            ) as mock_get:
+                mock_get.return_value.json.return_value = {
+                    "value": {"account": {"token": {"default": {"token": "NF_TEST_TOKEN_123"}}}}
+                }
+
+                # Batch check (no allocate) should NOT call nftoken API
+                batch = client.post(f"/check_account/{row_id}")
+                self.assertEqual(batch.status_code, 200)
+                self.assertNotIn("login_url", batch.json)
+                mock_get.assert_not_called()
+
+                # Check & allocate SHOULD convert cookie to nftoken login_url
+                allocated = client.post(f"/check_account/{row_id}", json={"allocate": True})
+                self.assertEqual(allocated.status_code, 200)
+                self.assertTrue(allocated.json["allocated"])
+                self.assertEqual(allocated.json["login_url"], "https://netflix.com/?nftoken=NF_TEST_TOKEN_123")
+                mock_get.assert_called_once()
+                self.assertEqual(
+                    mock_get.call_args.kwargs["headers"]["Cookie"],
+                    "NetflixId=v%3D3%26ct%3Dtest_token",
+                )
+
+                # Already allocated account should NOT call nftoken API again
+                mock_get.reset_mock()
+                repeat = client.post(f"/check_account/{row_id}", json={"allocate": True})
+                self.assertEqual(repeat.status_code, 200)
+                self.assertFalse(repeat.json.get("allocated", False))
+                mock_get.assert_not_called()
+
+            # Case-insensitive NetflixId lookup
+            with patch.object(m.requests, "get") as mock_get:
+                mock_get.return_value.json.return_value = {
+                    "value": {"account": {"token": {"default": {"token": "LOWER_CASE_OK"}}}}
+                }
+                self.assertEqual(
+                    m.get_netflix_login_url("netflixid=abc123; SecureNetflixId=xyz;"),
+                    "https://netflix.com/?nftoken=LOWER_CASE_OK",
+                )
+        finally:
+            with self.web.app_context():
+                m.AccountVault.query.filter_by(email=email).delete()
+                m.db.session.commit()
+
     def test_allocation_change_during_check_preserves_new_owner(self):
         m = self.module
         client = self.web.test_client()
@@ -423,8 +481,18 @@ class AccessTests(unittest.TestCase):
             ),
             (
                 "split@example.com | pass456 | Standard with ads | NetflixId=n1; SecureNetflixId=s1",
-                {"email": "split@example.com", "password": "pass456", "plan": "Standard",
+                {"email": "split@example.com", "password": "pass456", "plan": "Standard with Ads",
                  "cookies": "NetflixId=n1; SecureNetflixId=s1;"},
+            ),
+            (
+                "adsupper@example.com:pwAds | US | Standard with ADS | NetflixId=n2; SecureNetflixId=s2",
+                {"email": "adsupper@example.com", "password": "pwAds", "plan": "Standard with Ads",
+                 "cookies": "NetflixId=n2; SecureNetflixId=s2;"},
+            ),
+            (
+                "noads@example.com:pwNoAds | US | Standard No Ads | NetflixId=n3; SecureNetflixId=s3",
+                {"email": "noads@example.com", "password": "pwNoAds", "plan": "Standard",
+                 "cookies": "NetflixId=n3; SecureNetflixId=s3;"},
             ),
             (
                 "Email: labeled@example.com | Password: p789 | Plan: Ultra HD | 2FA: JBSWY3DPEHPK3PXP | "
@@ -565,6 +633,39 @@ class AccessTests(unittest.TestCase):
         finally:
             with self.web.app_context():
                 m.AccountVault.query.filter(m.AccountVault.email.in_(created_emails)).delete()
+                m.db.session.commit()
+
+    def test_standard_with_ads_is_separated_from_standard_and_batch_check_skips_death(self):
+        m = self.module
+        emails = ["std-only@example.invalid", "std-ads@example.invalid"]
+        with self.web.app_context():
+            std_row = m.AccountVault(email=emails[0], password="p1", plan=m.normalize_plan("STANDARD"), status="Chưa Check")
+            ads_row = m.AccountVault(email=emails[1], password="p2", plan=m.normalize_plan("Standard with ADS"), status="Chưa Check")
+            m.db.session.add_all([std_row, ads_row])
+            m.db.session.commit()
+            std_id, ads_id = std_row.id, ads_row.id
+
+        try:
+            with self.web.app_context():
+                std_only = m.AccountVault.unassigned_candidates("Standard").filter(
+                    m.AccountVault.id.in_([std_id, ads_id])
+                ).all()
+                ads_only = m.AccountVault.unassigned_candidates("Standard with Ads").filter(
+                    m.AccountVault.id.in_([std_id, ads_id])
+                ).all()
+                self.assertEqual([r.id for r in std_only], [std_id])
+                self.assertEqual([r.id for r in ads_only], [ads_id])
+
+            admin_html = self.dashboard("test-admin")
+            self.assertIn('<option value="Standard with Ads">Standard with Ads</option>', admin_html)
+            self.assertIn("Standard Ads", admin_html)
+            self.assertIn("row.dataset.result !== 'DEATH'", admin_html)
+
+            ctv_html = self.dashboard("test-alice")
+            self.assertIn('<option value="Standard with Ads">Standard with Ads</option>', ctv_html)
+        finally:
+            with self.web.app_context():
+                m.AccountVault.query.filter(m.AccountVault.email.in_(emails)).delete()
                 m.db.session.commit()
 
 

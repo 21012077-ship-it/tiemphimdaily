@@ -734,6 +734,7 @@
                             <select id="fetch_plan_ctv" aria-label="Gói tài khoản cần lấy" class="bg-white border border-teal-200 text-teal-800 rounded-lg px-3 py-2.5 text-sm">
                                 <option value="Premium">Premium</option>
                                 <option value="Standard">Standard (Phổ Thông)</option>
+                                <option value="Standard with Ads">Standard with Ads</option>
                             </select>
                             <button type="button" id="btn-fetch-acc-ctv" onclick="openFetchModalCTV(this)" class="bg-teal-600 hover:bg-teal-700 text-white px-6 py-3 rounded-lg text-sm font-bold shadow-md transition-all flex items-center gap-2">
                                 <i class="fas fa-wand-magic-sparkles"></i> Lấy tài khoản
@@ -910,6 +911,7 @@
                             <option value="">Tất cả gói</option>
                             <option value="Premium">Premium</option>
                             <option value="Standard">Standard</option>
+                            <option value="Standard with Ads">Standard with Ads</option>
                             <option value="N/A">N/A</option>
                         </select>
 
@@ -924,7 +926,7 @@
                 </div>
 
                 <!-- Statistics Cards -->
-                <div class="grid grid-cols-2 md:grid-cols-5 gap-4 mb-6">
+                <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4 mb-6">
                     <div class="bg-white border border-gray-200 rounded-xl p-4 shadow-sm text-center">
                         <div class="text-xs text-gray-500 font-bold uppercase tracking-wider mb-1">Tổng Kho</div>
                         <div class="text-2xl font-black text-gray-800">{{ vault_accounts|length }}</div>
@@ -944,6 +946,10 @@
                     <div class="bg-blue-50 border border-blue-200 rounded-xl p-4 shadow-sm text-center">
                         <div class="text-xs text-blue-600 font-bold uppercase tracking-wider mb-1">Standard</div>
                         <div class="text-2xl font-black text-blue-700">{{ vault_stats.standard if vault_stats else 0 }}</div>
+                    </div>
+                    <div class="bg-amber-50 border border-amber-200 rounded-xl p-4 shadow-sm text-center">
+                        <div class="text-xs text-amber-600 font-bold uppercase tracking-wider mb-1">Standard Ads</div>
+                        <div class="text-2xl font-black text-amber-700">{{ vault_stats.standard_ads if vault_stats else 0 }}</div>
                     </div>
                 </div>
 
@@ -1027,7 +1033,8 @@
                                         <div class="text-xs text-red-500 font-mono mt-1">{{ acc.password }}</div>
                                     </td>
                                     <td class="p-4 text-center">
-                                        <span class="px-2.5 py-1 rounded-md text-xs font-bold border {{ 'bg-purple-100 text-purple-700 border-purple-200' if 'Premium' in (acc.plan or '') else 'bg-gray-100 text-gray-600 border-gray-200' }}">{{ acc.plan or '—' }}</span>
+                                        {% set plan_lower = (acc.plan or '')|lower %}
+                                        <span class="px-2.5 py-1 rounded-md text-xs font-bold border whitespace-nowrap {{ 'bg-purple-100 text-purple-700 border-purple-200' if 'premium' in plan_lower else 'bg-amber-100 text-amber-700 border-amber-200' if ('ads' in plan_lower and 'no ads' not in plan_lower and 'without ads' not in plan_lower) else 'bg-blue-50 text-blue-700 border-blue-200' if 'standard' in plan_lower else 'bg-gray-100 text-gray-600 border-gray-200' }}">{{ acc.plan or '—' }}</span>
                                     </td>
                                     <td class="p-4">
                                         {% set cookies = acc.cookies or '' %}
@@ -2223,13 +2230,23 @@
 
         async function batchCheckAccounts() {
             if (vaultCheckRunning || fetchingAccount) return;
-            const rows = document.querySelectorAll('.vault-row');
-            if (rows.length === 0) {
+            const allRows = Array.from(document.querySelectorAll('.vault-row'));
+            if (allRows.length === 0) {
                 showToastMessage('Kho chưa có tài khoản để kiểm tra.');
                 return;
             }
 
-            if (!confirm(`Kiểm tra cookie của cả ${rows.length} tài khoản trong kho?`)) return;
+            const rows = allRows.filter(row => row.dataset.result !== 'DEATH');
+            const skippedDeath = allRows.length - rows.length;
+            if (rows.length === 0) {
+                showToastMessage('Không có tài khoản khả dụng để kiểm tra (tất cả đều đã Death).', 'warning');
+                return;
+            }
+
+            const confirmMsg = skippedDeath > 0
+                ? `Kiểm tra cookie của ${rows.length} tài khoản (bỏ qua ${skippedDeath} tài khoản đã Death)?`
+                : `Kiểm tra cookie của cả ${rows.length} tài khoản trong kho?`;
+            if (!confirm(confirmMsg)) return;
 
             const btn = document.getElementById('btn-batch-check');
             const originalHTML = btn.innerHTML;
@@ -2263,7 +2280,8 @@
             }
 
             const unverified = rows.length - live - death;
-            showToastMessage(`Đã kiểm tra ${rows.length} tài khoản. Hoạt động ${live}, Death ${death}, chưa xác minh ${unverified}.`,
+            const skipNote = skippedDeath > 0 ? ` (bỏ qua ${skippedDeath} Death)` : '';
+            showToastMessage(`Đã kiểm tra ${rows.length} tài khoản${skipNote}. Hoạt động ${live}, Death ${death}, chưa xác minh ${unverified}.`,
                 unverified > 0 ? 'warning' : 'success');
         }
 
@@ -2369,8 +2387,15 @@
                     tdPlan.className = 'p-3 text-center';
                     if (item.plan) {
                         const planSpan = document.createElement('span');
-                        const isPremium = item.plan.toLowerCase().includes('premium');
-                        planSpan.className = `px-2 py-0.5 rounded font-bold border ${isPremium ? 'bg-purple-100 text-purple-700 border-purple-200' : 'bg-blue-50 text-blue-700 border-blue-200'}`;
+                        const lowerPlan = item.plan.toLowerCase();
+                        const isPremium = lowerPlan.includes('premium');
+                        const isStandardAds = lowerPlan.includes('ads') && !lowerPlan.includes('no ads') && !lowerPlan.includes('without ads');
+                        const planCls = isPremium
+                            ? 'bg-purple-100 text-purple-700 border-purple-200'
+                            : isStandardAds
+                                ? 'bg-amber-100 text-amber-700 border-amber-200'
+                                : 'bg-blue-50 text-blue-700 border-blue-200';
+                        planSpan.className = `px-2 py-0.5 rounded font-bold border whitespace-nowrap ${planCls}`;
                         planSpan.textContent = item.plan;
                         tdPlan.appendChild(planSpan);
                     } else {
