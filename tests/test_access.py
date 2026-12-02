@@ -786,6 +786,96 @@ class AccessTests(unittest.TestCase):
                 m.AccountVault.query.filter_by(email=email).delete()
                 m.db.session.commit()
 
+    def test_collect_fetches_all_profiles_payment_and_next_billing_from_subpages(self):
+        m = self.module
+        # Merging profiles unions instead of keeping only the first active profile
+        merged = m.merge_account_info(
+            {"profiles": ["AMJ"], "plan": "Premium"},
+            {"profiles": ["AMJ", "Sara", "Naia", "Ana", "Add Profile"], "next_billing": "4 Jan 2027"},
+        )
+        self.assertEqual(merged["profiles"], ["AMJ", "Sara", "Naia", "Ana"])
+        self.assertEqual(merged["next_billing"], "4 Jan 2027")
+
+        # Multi-line Next payment & brand-on-separate-line payment parsing
+        multiline_body = (
+            "Membership details\n"
+            "Next payment\n"
+            "4 January 2027\n"
+            "VISA\n"
+            "• • • • 2102\n"
+        )
+        parsed_ml = m.extract_netflix_account_info(body_text=multiline_body, status_code="LIVE")
+        self.assertEqual(parsed_ml["next_billing"], "4 Jan 2027")
+        self.assertEqual(parsed_ml["payment"], "VISA - 2102 ( 1 CC )")
+
+        # Simulate /YourAccount having only 1 active profile (AMJ) and no payment/next_billing,
+        # then /account/membership returning payment & next_billing and /profiles/manage returning all 4 profiles
+        state = {"url": "https://www.netflix.com/YourAccount"}
+
+        class FakeResponse:
+            ok = True
+
+        class FakePage:
+            @property
+            def url(self):
+                return state["url"]
+
+            def goto(self, url, **_kwargs):
+                state["url"] = url
+                return FakeResponse()
+
+            def wait_for_selector(self, *_args, **_kwargs):
+                return None
+
+            def content(self):
+                return "<html><body>" + ("x" * 150) + "</body></html>"
+
+            def inner_text(self, _sel):
+                if "membership" in state["url"]:
+                    return "Premium\nNext payment\n4 January 2027\nVISA\n•••• 2102"
+                return "Member since 4 Dec 2020"
+
+            def evaluate(self, _script):
+                if "profiles/manage" in state["url"]:
+                    return {
+                        "runtime": None,
+                        "dom": {"profiles": ["AMJ", "Sara", "Naia", "Ana", "Add Profile"]},
+                    }
+                if "membership" in state["url"]:
+                    return {
+                        "runtime": None,
+                        "dom": {"payment_brands": ["VISA"], "payment_text": "•••• 2102", "next_billing_text": "4 January 2027"},
+                    }
+                return {
+                    "runtime": {
+                        "reactContext": {
+                            "models": {
+                                "userInfo": {
+                                    "data": {
+                                        "countryOfSignup": "ES",
+                                        "memberSince": "2020-12-04",
+                                        "emailAddress": "saravarasg011@gmail.com",
+                                        "profileName": "AMJ",
+                                    }
+                                },
+                                "membership": {"data": {"localizedPlanName": "Premium"}},
+                            }
+                        }
+                    },
+                    "dom": {},
+                }
+
+        with patch.object(m.time, "sleep"):
+            collected = m._collect_netflix_account_info(FakePage(), "LIVE", captured_jsons=[])
+
+        self.assertEqual(collected["region"], "Spain")
+        self.assertEqual(collected["member_since"], "4 Dec 2020")
+        self.assertEqual(collected["plan"], "Premium")
+        self.assertEqual(collected["payment"], "VISA - 2102 ( 1 CC )")
+        self.assertEqual(collected["next_billing"], "4 Jan 2027")
+        self.assertEqual(collected["profiles"], ["AMJ", "Sara", "Naia", "Ana"])
+        self.assertEqual(collected["email"], "saravarasg011@gmail.com")
+
 
 if __name__ == "__main__":
     unittest.main()
