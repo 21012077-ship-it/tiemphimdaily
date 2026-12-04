@@ -4,6 +4,7 @@ import json
 import html as html_lib
 from html.parser import HTMLParser
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import uuid
 import time
 import click
@@ -132,6 +133,7 @@ class AccountVault(db.Model):
     assigned_at = db.Column(db.DateTime, nullable=True)
     last_checked_at = db.Column(db.DateTime, nullable=True)
     next_recheck_at = db.Column(db.DateTime, nullable=True)
+    last_watched_at = db.Column(db.DateTime, nullable=True)
     account_info = db.Column(db.Text, nullable=True)
 
     @property
@@ -143,6 +145,28 @@ class AccountVault(db.Model):
             return data if isinstance(data, dict) else {}
         except Exception:
             return {}
+
+    @property
+    def has_viewing_history(self):
+        return self.last_watched_at is not None or bool(self.parsed_account_info.get('never_watched'))
+
+    @property
+    def last_watched_label(self):
+        info = self.parsed_account_info
+        if info.get('never_watched'):
+            return 'Chưa xem'
+        if self.last_watched_at:
+            return self.last_watched_at.strftime('%d/%m/%Y')
+        return ''
+
+    @property
+    def viewing_priority_key(self):
+        info = self.parsed_account_info
+        if info.get('never_watched'):
+            return (0, datetime.min, self.id or 0)
+        if self.last_watched_at is not None:
+            return (1, self.last_watched_at, self.id or 0)
+        return (2, datetime.max, self.id or 0)
 
     @property
     def account_info_text(self):
@@ -162,6 +186,22 @@ class AccountVault(db.Model):
             cleaned['plan'] = self.plan
         elif self.plan and not cleaned.get('plan'):
             cleaned['plan'] = self.plan
+        if cleaned.get('never_watched'):
+            self.last_watched_at = None
+        else:
+            ts = cleaned.get('last_watched_ts')
+            iso_val = cleaned.get('last_watched_iso')
+            if isinstance(ts, (int, float)) and ts > 0:
+                sec = ts / 1000.0 if ts > 10**11 else float(ts)
+                try:
+                    self.last_watched_at = datetime.utcfromtimestamp(sec)
+                except Exception:
+                    pass
+            elif isinstance(iso_val, str) and iso_val:
+                try:
+                    self.last_watched_at = datetime.strptime(iso_val[:10], '%Y-%m-%d')
+                except Exception:
+                    pass
         self.account_info = json.dumps(cleaned, ensure_ascii=False)
 
     @hybrid_property
@@ -487,6 +527,11 @@ with app.app_context():
                     db.session.execute(text("ALTER TABLE account_vault ADD COLUMN IF NOT EXISTS account_info TEXT"))
                 else:
                     db.session.execute(text("ALTER TABLE account_vault ADD COLUMN account_info TEXT"))
+            if 'last_watched_at' not in columns:
+                if db.engine.dialect.name == 'postgresql':
+                    db.session.execute(text("ALTER TABLE account_vault ADD COLUMN IF NOT EXISTS last_watched_at TIMESTAMP"))
+                else:
+                    db.session.execute(text("ALTER TABLE account_vault ADD COLUMN last_watched_at DATETIME"))
             db.session.commit()
 
         if 'premium_account' in user_tables:
@@ -595,6 +640,7 @@ def get_visible_premiums(visible_slots):
 
 
 def format_vault_check(acc):
+    info = acc.parsed_account_info
     return {
         "id": acc.id,
         "plan": acc.plan,
@@ -603,7 +649,9 @@ def format_vault_check(acc):
         "allocation_label": acc.allocation_label,
         "subscription_result": acc.last_subscription_result,
         "subscription_label": acc.subscription_label,
-        "account_info": acc.parsed_account_info,
+        "last_watched_label": acc.last_watched_label,
+        "target_profile": info.get("target_profile") if isinstance(info, dict) else None,
+        "account_info": info,
         "account_info_text": acc.account_info_text,
     }
 
@@ -1472,6 +1520,14 @@ def format_account_info_text(info, fallback_email=""):
         f"Profiles: {profiles_str or 'N/A'}",
         f"Email: {info.get('email') or fallback_email or 'N/A'}",
     ]
+    if info.get("last_watched"):
+        lines.append(f"Last Watched: {info['last_watched']}")
+    target_profile = info.get("target_profile")
+    if isinstance(target_profile, dict) and target_profile.get("name"):
+        tp_label = target_profile["name"]
+        if target_profile.get("last_watched"):
+            tp_label += f" ({target_profile['last_watched']})"
+        lines.append(f"Target Profile: {tp_label}")
     return "\n".join(lines)
 
 
@@ -1719,6 +1775,328 @@ def _extract_first_bool(objs, keys):
     return None
 
 
+def _extract_shakti_meta(json_objs, html_text=""):
+    build_id = str(_extract_first_scalar(json_objs, ("BUILD_IDENTIFIER", "buildIdentifier")) or "").strip()
+    auth_url = str(_extract_first_scalar(json_objs, ("authURL", "authUrl")) or "").strip()
+    decoded = _decode_netflix_escapes(html_text or "") if html_text else ""
+    if not build_id and decoded:
+        m = re.search(r'"(?:BUILD_IDENTIFIER|buildIdentifier)"\s*:\s*"([^"]{4,40})"', decoded)
+        if m:
+            build_id = m.group(1).strip()
+    if not auth_url and decoded:
+        m = re.search(r'"(?:authURL|authUrl)"\s*:\s*"([^"]{10,200})"', decoded)
+        if m:
+            auth_url = m.group(1).strip()
+    return build_id, auth_url
+
+
+def _extract_profile_entries_from_sources(json_objs, html_text=""):
+    """Trích xuất danh sách hồ sơ kèm GUID (`{guid, name, is_kids}`) từ JSON/HTML Netflix."""
+    entries = []
+    by_guid = {}
+
+    def add_entry(guid, name="", is_kids=False):
+        g = _decode_netflix_escapes(str(guid or "")).strip()
+        if not g or len(g) < 6 or len(g) > 64 or not re.match(r'^[A-Za-z0-9_\-]+$', g):
+            return
+        n = _decode_netflix_escapes(str(name or "")).strip()
+        if n.lower() in _IGNORED_PROFILE_NAMES:
+            n = ""
+        if g in by_guid:
+            if n and not by_guid[g]["name"]:
+                by_guid[g]["name"] = n
+            if is_kids:
+                by_guid[g]["is_kids"] = True
+            return
+        item = {"guid": g, "name": n, "is_kids": bool(is_kids)}
+        by_guid[g] = item
+        entries.append(item)
+
+    for obj in json_objs:
+        for d in _iter_nested_dicts(obj):
+            if isinstance(d.get("profiles"), dict):
+                for key_guid, item in d["profiles"].items():
+                    if not isinstance(item, dict):
+                        continue
+                    summary = item.get("summary")
+                    src = summary.get("value") if isinstance(summary, dict) and isinstance(summary.get("value"), dict) else (summary if isinstance(summary, dict) else item)
+                    name = src.get("profileName") or src.get("name") or item.get("profileName") or ""
+                    guid = src.get("guid") or item.get("guid") or key_guid
+                    is_kids = bool(src.get("isKids") or item.get("isKids"))
+                    if name or (isinstance(key_guid, str) and len(key_guid) >= 16):
+                        add_entry(guid, name, is_kids)
+            elif isinstance(d.get("profiles"), list):
+                for item in d["profiles"]:
+                    if isinstance(item, dict) and item.get("guid"):
+                        add_entry(
+                            item.get("guid"),
+                            item.get("profileName") or item.get("name") or "",
+                            bool(item.get("isKids")),
+                        )
+            if d.get("guid") and (d.get("profileName") or d.get("avatarName")):
+                val_name = d.get("profileName")
+                if isinstance(val_name, dict):
+                    val_name = val_name.get("value")
+                add_entry(d.get("guid"), val_name or "", bool(d.get("isKids")))
+
+    if html_text:
+        decoded = _decode_netflix_escapes(html_text)
+        for m in re.finditer(r'/settings/(?:viewed|language)/([A-Za-z0-9_\-]{12,48})', decoded):
+            add_entry(m.group(1))
+        for m in re.finditer(
+            r'"guid"\s*:\s*"([A-Za-z0-9_\-]{12,48})"[^\{\}]{0,300}?"profileName"\s*:\s*"([^"\\]{1,50})"',
+            decoded,
+        ):
+            add_entry(m.group(1), m.group(2))
+        for m in re.finditer(
+            r'"profileName"\s*:\s*"([^"\\]{1,50})"[^\{\}]{0,300}?"guid"\s*:\s*"([A-Za-z0-9_\-]{12,48})"',
+            decoded,
+        ):
+            add_entry(m.group(2), m.group(1))
+
+    return entries
+
+
+def _parse_viewing_date_to_datetime(raw_val):
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, (int, float)) and raw_val > 0:
+        sec = raw_val / 1000.0 if raw_val > 10**11 else float(raw_val)
+        try:
+            dt = datetime.utcfromtimestamp(sec)
+            if 2005 <= dt.year <= 2100:
+                return dt
+        except Exception:
+            return None
+        return None
+
+    s = _decode_netflix_escapes(str(raw_val)).strip()
+    if not s:
+        return None
+
+    m = re.search(r'(\d{4})-(\d{1,2})-(\d{1,2})', s)
+    if m:
+        try:
+            return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            pass
+
+    # Numeric M/D/YY or D/M/YYYY
+    m = re.search(r'\b(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{2,4})\b', s)
+    if m:
+        p1, p2, yr = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if yr < 100:
+            yr += 2000
+        # Netflix default en-US dateStr is M/D/YY
+        if 1 <= p1 <= 12 and 1 <= p2 <= 31:
+            try:
+                return datetime(yr, p1, p2)
+            except ValueError:
+                pass
+        if 1 <= p2 <= 12 and 1 <= p1 <= 31:
+            try:
+                return datetime(yr, p2, p1)
+            except ValueError:
+                pass
+
+    # Day Month Year or Month Day, Year
+    m = re.search(r'\b(\d{1,2})\s*(?:de\s+|th\s+)?([A-Za-zÀ-ÿ]+)\.?\s*(?:de\s+|,?\s*)(\d{4})\b', s)
+    if m:
+        mon = _MONTH_MAP.get(m.group(2).rstrip('.').lower())
+        if mon:
+            try:
+                return datetime(int(m.group(3)), mon, int(m.group(1)))
+            except ValueError:
+                pass
+
+    m = re.search(r'\b([A-Za-zÀ-ÿ]+)\.?\s+(\d{1,2}),?\s+(\d{4})\b', s)
+    if m:
+        mon = _MONTH_MAP.get(m.group(1).rstrip('.').lower())
+        if mon:
+            try:
+                return datetime(int(m.group(3)), mon, int(m.group(2)))
+            except ValueError:
+                pass
+
+    return None
+
+
+def _extract_latest_watch_from_viewing_payload(data=None, html_text=""):
+    """Trả về `(verified: bool, latest_dt: datetime | None)`. `verified=True, latest_dt=None` nghĩa là chưa từng xem."""
+    dates = []
+    verified = False
+
+    if isinstance(data, dict) and isinstance(data.get("viewedItems"), list):
+        verified = True
+        for item in data["viewedItems"]:
+            if not isinstance(item, dict):
+                continue
+            dt = _parse_viewing_date_to_datetime(item.get("date"))
+            if dt is None:
+                dt = _parse_viewing_date_to_datetime(item.get("dateStr"))
+            if dt is not None:
+                dates.append(dt)
+        return True, (max(dates) if dates else None)
+
+    if isinstance(html_text, str) and html_text:
+        decoded = _decode_netflix_escapes(html_text)
+        vi_match = re.search(r'"viewedItems"\s*:\s*\[', decoded)
+        if vi_match:
+            verified = True
+            window = decoded[vi_match.start():vi_match.start() + 30000]
+            for dm in re.finditer(r'"date"\s*:\s*(\d{10,13})', window):
+                dt = _parse_viewing_date_to_datetime(int(dm.group(1)))
+                if dt is not None:
+                    dates.append(dt)
+            if not dates:
+                for dm in re.finditer(r'"dateStr"\s*:\s*"([^"]{4,30})"', window):
+                    dt = _parse_viewing_date_to_datetime(dm.group(1))
+                    if dt is not None:
+                        dates.append(dt)
+            return True, (max(dates) if dates else None)
+
+        for dm in re.finditer(r'class=["\'][^"\']*col\s+date[^"\']*["\'][^>]*>([^<]{4,40})<', html_text, re.IGNORECASE):
+            dt = _parse_viewing_date_to_datetime(html_lib.unescape(dm.group(1)).strip())
+            if dt is not None:
+                verified = True
+                dates.append(dt)
+
+        low_html = html_text.lower()
+        if not dates and any(
+            marker in low_html
+            for marker in (
+                "viewingactivity", "viewing activity", "hoạt động xem",
+                "retable", "no viewing activity", "haven't watched anything",
+            )
+        ):
+            verified = True
+
+    return verified, (max(dates) if dates else None)
+
+
+def _fetch_profile_latest_watch(session, guid="", build_id=""):
+    """Lấy ngày xem phim gần nhất của 1 hồ sơ qua Shakti JSON hoặc `/settings/viewed/<guid>`."""
+    if session is None:
+        return False, None
+
+    if build_id:
+        try:
+            params = {"pg": "0", "pgSize": "5"}
+            if guid:
+                params["guid"] = guid
+            resp = session.get(
+                f"https://www.netflix.com/api/shakti/{build_id}/viewingactivity",
+                params=params,
+                allow_redirects=True,
+                timeout=8,
+            )
+            if resp and resp.ok and "login" not in (resp.url or "").lower():
+                try:
+                    payload = resp.json()
+                except Exception:
+                    payload = None
+                verified, latest_dt = _extract_latest_watch_from_viewing_payload(data=payload)
+                if verified:
+                    return True, latest_dt
+        except Exception:
+            pass
+
+    target_url = f"https://www.netflix.com/settings/viewed/{guid}" if guid else "https://www.netflix.com/viewingactivity"
+    try:
+        resp = session.get(target_url, allow_redirects=True, timeout=8)
+        if resp and resp.ok and "login" not in (resp.url or "").lower():
+            verified, latest_dt = _extract_latest_watch_from_viewing_payload(html_text=resp.text)
+            if verified:
+                return True, latest_dt
+    except Exception:
+        pass
+
+    return False, None
+
+
+def _collect_viewing_activity_http(session, profile_entries, build_id=""):
+    """Kiểm tra lịch sử xem của các hồ sơ để tìm ngày xem gần nhất của tài khoản & hồ sơ ít xem nhất."""
+    activities = []
+    if profile_entries:
+        for entry in profile_entries[:6]:
+            verified, latest_dt = _fetch_profile_latest_watch(session, guid=entry["guid"], build_id=build_id)
+            activities.append({
+                "guid": entry["guid"],
+                "name": entry.get("name") or "",
+                "is_kids": bool(entry.get("is_kids")),
+                "verified": verified,
+                "last_watched_dt": latest_dt,
+            })
+    else:
+        verified, latest_dt = _fetch_profile_latest_watch(session, guid="", build_id=build_id)
+        if verified:
+            activities.append({
+                "guid": "",
+                "name": "",
+                "is_kids": False,
+                "verified": True,
+                "last_watched_dt": latest_dt,
+            })
+
+    verified_activities = [a for a in activities if a["verified"]]
+    watch_dates = [a["last_watched_dt"] for a in verified_activities if a["last_watched_dt"] is not None]
+
+    account_last_dt = max(watch_dates) if watch_dates else None
+    never_watched = bool(verified_activities) and not watch_dates
+
+    # Chọn hồ sơ ít hoạt động nhất (ưu tiên hồ sơ không phải Kids, chưa xem hoặc xem xa nhất)
+    pool = [a for a in activities if not a["is_kids"]] or activities
+    target_entry = None
+    if pool:
+        def _profile_rank(item):
+            if item["verified"] and item["last_watched_dt"] is None:
+                return (0, datetime.min)
+            if item["last_watched_dt"] is not None:
+                return (1, item["last_watched_dt"])
+            return (2, datetime.max)
+        target_entry = min(pool, key=_profile_rank)
+
+    result = {}
+    if never_watched:
+        result["never_watched"] = True
+        result["last_watched"] = "Chưa xem"
+        result["last_watched_iso"] = ""
+    elif account_last_dt is not None:
+        result["never_watched"] = False
+        result["last_watched_ts"] = int(account_last_dt.timestamp())
+        result["last_watched_iso"] = account_last_dt.strftime("%Y-%m-%d")
+        result["last_watched"] = account_last_dt.strftime("%d/%m/%Y")
+
+    if target_entry and (target_entry.get("guid") or target_entry.get("name")):
+        tp_dt = target_entry["last_watched_dt"]
+        tp_label = (
+            "Chưa xem"
+            if (target_entry["verified"] and tp_dt is None)
+            else (tp_dt.strftime("%d/%m/%Y") if tp_dt is not None else "")
+        )
+        result["target_profile"] = {
+            "guid": target_entry.get("guid") or "",
+            "name": target_entry.get("name") or "",
+            "last_watched": tp_label,
+        }
+
+    if activities:
+        result["profile_activities"] = [
+            {
+                "guid": a["guid"],
+                "name": a["name"],
+                "last_watched": (
+                    "Chưa xem"
+                    if (a["verified"] and a["last_watched_dt"] is None)
+                    else (a["last_watched_dt"].strftime("%d/%m/%Y") if a["last_watched_dt"] is not None else "")
+                ),
+            }
+            for a in activities
+        ]
+
+    return result
+
+
 def _collect_netflix_account_info(session, initial_html, status_code, initial_snapshot=None):
     """Trích xuất thông tin chi tiết bằng HTTP keep-alive (không dùng trình duyệt)."""
     if initial_snapshot is not None:
@@ -1735,11 +2113,15 @@ def _collect_netflix_account_info(session, initial_html, status_code, initial_sn
         extra_jsons=extra_jsons,
     )
 
+    all_jsons = ([runtime_json] if isinstance(runtime_json, dict) else []) + list(extra_jsons or [])
+    build_id, auth_url = _extract_shakti_meta(all_jsons, html_str)
+    profile_entries = _extract_profile_entries_from_sources(all_jsons, html_str)
+
     if not (session is not None and isinstance(html_str, str) and len(html_str) > 100):
         return info
 
     def fetch_and_merge(url):
-        nonlocal info
+        nonlocal info, build_id, auth_url, profile_entries
         try:
             resp = session.get(url, allow_redirects=True, timeout=10)
             if resp and resp.ok and "login" not in (resp.url or "").lower():
@@ -1753,25 +2135,54 @@ def _collect_netflix_account_info(session, initial_html, status_code, initial_sn
                     extra_jsons=sub_extra,
                 )
                 info = merge_account_info(info, extra)
+                sub_jsons = ([sub_rt] if isinstance(sub_rt, dict) else []) + list(sub_extra or [])
+                sub_build, sub_auth = _extract_shakti_meta(sub_jsons, sub_html)
+                if sub_build and not build_id:
+                    build_id = sub_build
+                if sub_auth and not auth_url:
+                    auth_url = sub_auth
+                more_entries = _extract_profile_entries_from_sources(sub_jsons, sub_html)
+                if more_entries:
+                    existing_guids = {e["guid"]: e for e in profile_entries}
+                    for entry in more_entries:
+                        if entry["guid"] in existing_guids:
+                            if entry["name"] and not existing_guids[entry["guid"]]["name"]:
+                                existing_guids[entry["guid"]]["name"] = entry["name"]
+                        else:
+                            existing_guids[entry["guid"]] = entry
+                            profile_entries.append(entry)
         except Exception:
             pass
 
     if not all(info.get(k) for k in ("plan", "payment", "next_billing", "member_since")):
         fetch_and_merge("https://www.netflix.com/account/membership")
 
-    if len(info.get("profiles") or []) <= 1:
+    if len(info.get("profiles") or []) <= 1 or not profile_entries:
         fetch_and_merge("https://www.netflix.com/profiles/manage")
-    if len(info.get("profiles") or []) <= 1:
+    if len(info.get("profiles") or []) <= 1 or not profile_entries:
         fetch_and_merge("https://www.netflix.com/account/profiles")
 
     if not info.get("email"):
         fetch_and_merge("https://www.netflix.com/account/security")
+
+    # Lưu lại auth_url & build_id cho lượt đổi ngôn ngữ hồ sơ nếu cần
+    _last_check_details.auth_url = auth_url
+    _last_check_details.build_id = build_id
+
+    if status_code == 'LIVE' and (profile_entries or build_id):
+        try:
+            viewing_info = _collect_viewing_activity_http(session, profile_entries, build_id=build_id)
+            info.update(viewing_info)
+        except Exception:
+            pass
 
     return info
 
 
 def check_netflix_cookie_live(cookie_text):
     _last_check_details.info = None
+    _last_check_details.auth_url = ""
+    _last_check_details.build_id = ""
     cookies = convert_cookies_for_http(parse_cookie_blob(cookie_text))
     if not cookies:
         return 'DEAD', "Cookie rỗng hoặc sai định dạng."
@@ -2212,6 +2623,7 @@ def reset_vault(item_id):
     acc.assigned_to_user_id = None
     acc.assigned_at = None
     acc.next_recheck_at = None
+    acc.last_watched_at = None
     acc.account_info = None
 
     db.session.commit()
@@ -2903,6 +3315,232 @@ def delete_vault(item_id):
     return redirect(url_for('index') + '#view-vault')
 
 
+FETCH_VIEWING_SCAN_LIMIT = 5
+
+
+def _switch_profile_language_playwright(cookie_text, profile_guid="", profile_name=""):
+    """Fallback dùng Playwright để đổi ngôn ngữ hồ sơ sang Tiếng Việt khi HTTP không xác nhận được."""
+    cookies = convert_cookies_for_playwright(parse_cookie_blob(cookie_text))
+    if not cookies:
+        return False, "Cookie rỗng hoặc sai định dạng."
+    browser = None
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
+            context = browser.new_context(
+                viewport={"width": 1280, "height": 800},
+                locale="en-US",
+                extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+            )
+            context.add_cookies(cookies)
+            page = context.new_page()
+
+            target_urls = []
+            if profile_guid:
+                target_urls.append(f"https://www.netflix.com/settings/language/{profile_guid}")
+                target_urls.append(f"https://www.netflix.com/account/profiles/{profile_guid}/languages")
+            target_urls.append("https://www.netflix.com/profiles/manage")
+
+            for url in target_urls:
+                try:
+                    resp = page.goto(url, wait_until="domcontentloaded", timeout=20000)
+                    time.sleep(2.0)
+                    if not resp or not resp.ok or "login" in (page.url or "").lower():
+                        continue
+                    vi_loc = page.locator(
+                        'input[value="vi"], input[value="vi-VN"], '
+                        'label:has-text("Tiếng Việt"), [data-uia*="language"] :text("Tiếng Việt")'
+                    ).first
+                    if vi_loc.count() > 0:
+                        vi_loc.click(force=True, timeout=5000)
+                        time.sleep(0.5)
+                        save_btn = page.locator(
+                            'button[data-uia="language-save-button"], '
+                            'button[data-uia*="save"], button[type="submit"], '
+                            'button:has-text("Save"), button:has-text("Lưu")'
+                        ).first
+                        if save_btn.count() > 0:
+                            save_btn.click(timeout=5000)
+                            time.sleep(1.5)
+                            return True, f"Đã đổi hồ sơ '{profile_name or profile_guid}' sang Tiếng Việt."
+                except Exception:
+                    continue
+            return False, "Không tìm thấy mục chọn ngôn ngữ Tiếng Việt trên Netflix."
+    except Exception:
+        return False, "Không thể đổi ngôn ngữ hồ sơ tự động."
+    finally:
+        if browser:
+            try:
+                browser.close()
+            except Exception:
+                pass
+
+
+def switch_netflix_profile_to_vietnamese(cookie_text, profile_guid="", profile_name="", auth_url="", build_id=""):
+    """Đổi ngôn ngữ hiển thị của hồ sơ mục tiêu sang Tiếng Việt (ưu tiên HTTP nhanh, fallback Playwright)."""
+    cookies = convert_cookies_for_http(parse_cookie_blob(cookie_text))
+    if not cookies:
+        return False, "Cookie rỗng hoặc sai định dạng."
+
+    guid = (profile_guid or "").strip()
+    name = (profile_name or "").strip()
+    token_auth = (auth_url or "").strip()
+    shakti_build = (build_id or "").strip()
+
+    try:
+        session = requests.Session()
+        try:
+            session.headers.update(_HTTP_CHECK_HEADERS)
+            for c in cookies:
+                session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
+
+            if not token_auth or not guid:
+                for page_url in ("https://www.netflix.com/profiles/manage", "https://www.netflix.com/account/profiles"):
+                    try:
+                        resp = session.get(page_url, allow_redirects=True, timeout=10)
+                        if not resp or not resp.ok or "login" in (resp.url or "").lower():
+                            continue
+                        sub_html, _, sub_rt, _, sub_extra = _parse_http_page_snapshot(resp.text)
+                        sub_jsons = ([sub_rt] if isinstance(sub_rt, dict) else []) + list(sub_extra or [])
+                        b_id, a_url = _extract_shakti_meta(sub_jsons, sub_html)
+                        if b_id and not shakti_build:
+                            shakti_build = b_id
+                        if a_url and not token_auth:
+                            token_auth = a_url
+                        if not guid:
+                            entries = _extract_profile_entries_from_sources(sub_jsons, sub_html)
+                            if entries:
+                                matched = None
+                                if name:
+                                    for entry in entries:
+                                        if (entry.get("name") or "").strip().lower() == name.lower():
+                                            matched = entry
+                                            break
+                                if not matched:
+                                    non_kids = [e for e in entries if not e.get("is_kids")]
+                                    matched = (non_kids or entries)[0]
+                                guid = matched.get("guid") or ""
+                                if not name:
+                                    name = matched.get("name") or ""
+                        if token_auth and guid:
+                            break
+                    except Exception:
+                        continue
+
+            label = name or guid or "mặc định"
+
+            # 1. Thử đổi ngôn ngữ nhanh qua HTTP form `/settings/language/<guid>`
+            if guid and token_auth:
+                try:
+                    resp = session.post(
+                        f"https://www.netflix.com/settings/language/{guid}",
+                        data={
+                            "authURL": token_auth,
+                            "language": "vi",
+                            "displayLanguage": "vi",
+                            "action": "save",
+                        },
+                        headers={
+                            "Referer": f"https://www.netflix.com/settings/language/{guid}",
+                            "Origin": "https://www.netflix.com",
+                        },
+                        allow_redirects=True,
+                        timeout=10,
+                    )
+                    if resp and resp.ok and "login" not in (resp.url or "").lower():
+                        low_url = (resp.url or "").lower()
+                        low_body = (resp.text or "").lower()
+                        if (
+                            "/youraccount" in low_url
+                            or "/account" in low_url
+                            or "/profiles" in low_url
+                            or '"language":"vi"' in low_body
+                            or 'value="vi" checked' in low_body
+                            or "tiếng việt" in low_body
+                        ):
+                            return True, f"Đã đổi hồ sơ '{label}' sang Tiếng Việt."
+                except Exception:
+                    pass
+
+            # 2. Thử đổi ngôn ngữ qua Shakti API `/api/shakti/<build>/profiles/manage`
+            if guid and token_auth and shakti_build:
+                try:
+                    payload = {
+                        "authURL": token_auth,
+                        "guid": guid,
+                        "language": "vi",
+                    }
+                    if name:
+                        payload["name"] = name
+                    resp = session.post(
+                        f"https://www.netflix.com/api/shakti/{shakti_build}/profiles/manage",
+                        json=payload,
+                        headers={
+                            "Referer": "https://www.netflix.com/profiles/manage",
+                            "Origin": "https://www.netflix.com",
+                        },
+                        timeout=10,
+                    )
+                    if resp and resp.ok and "login" not in (resp.url or "").lower():
+                        try:
+                            jdata = resp.json()
+                        except Exception:
+                            jdata = {}
+                        if isinstance(jdata, dict) and not jdata.get("errorCode") and not jdata.get("errors"):
+                            return True, f"Đã đổi hồ sơ '{label}' sang Tiếng Việt."
+                except Exception:
+                    pass
+        finally:
+            try:
+                session.close()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    # 3. Fallback sang Playwright cho đúng 1 tài khoản đang cấp
+    if guid or name:
+        return _switch_profile_language_playwright(cookie_text, profile_guid=guid, profile_name=name)
+    return False, "Không xác định được hồ sơ để đổi sang Tiếng Việt."
+
+
+def _apply_profile_language_for_allocation(acc, account_info=None, auth_url="", build_id=""):
+    """Chọn hồ sơ ít xem nhất của tài khoản đã cấp và đổi ngôn ngữ sang Tiếng Việt."""
+    info = account_info if isinstance(account_info, dict) else acc.parsed_account_info
+    if not isinstance(info, dict) or not info:
+        return None
+    target = info.get("target_profile") if isinstance(info.get("target_profile"), dict) else None
+    if not target:
+        profiles = info.get("profiles") or []
+        if profiles:
+            target = {"guid": "", "name": str(profiles[0]), "last_watched": info.get("last_watched") or ""}
+    if not target or not (target.get("guid") or target.get("name")):
+        return None
+
+    switched, lang_msg = switch_netflix_profile_to_vietnamese(
+        acc.cookies,
+        profile_guid=target.get("guid") or "",
+        profile_name=target.get("name") or "",
+        auth_url=auth_url,
+        build_id=build_id,
+    )
+    selected = {
+        "guid": target.get("guid") or "",
+        "name": target.get("name") or "",
+        "last_watched": target.get("last_watched") or acc.last_watched_label or "",
+        "language_switched": bool(switched),
+        "language_message": lang_msg,
+    }
+    updated_info = dict(info)
+    updated_target = dict(target)
+    if switched:
+        updated_target["language"] = "vi"
+    updated_info["target_profile"] = updated_target
+    acc.record_account_info(updated_info)
+    db.session.commit()
+    return selected
+
+
 def allocate_vault_account(acc):
     now = datetime.now()
     acc.status = 'Đã Cấp'
@@ -2926,8 +3564,12 @@ def check_account(item_id):
 
     checked_cookies = acc.cookies
     _last_check_details.info = None
+    _last_check_details.auth_url = ""
+    _last_check_details.build_id = ""
     status_code, check_msg = check_netflix_cookie_live(checked_cookies)
     account_info = getattr(_last_check_details, 'info', None)
+    auth_url = getattr(_last_check_details, 'auth_url', '')
+    build_id = getattr(_last_check_details, 'build_id', '')
     acc = db.session.get(AccountVault, item_id, populate_existing=True, with_for_update=True)
     if acc is None:
         return jsonify(success=False, message='Không tìm thấy tài khoản.'), 404
@@ -2939,9 +3581,14 @@ def check_account(item_id):
         acc.record_account_info(account_info)
     if allocate and status_code == 'LIVE' and not acc.is_allocated:
         allocate_vault_account(acc)
+        selected_profile = _apply_profile_language_for_allocation(acc, account_info, auth_url=auth_url, build_id=build_id)
         login_url = get_netflix_login_url(acc.cookies)
-        return jsonify(success=True, allocated=True, message=f'Lấy tài khoản thành công. {check_msg}',
+        msg = f'Lấy tài khoản thành công. {check_msg}'
+        if selected_profile and selected_profile.get('language_message'):
+            msg = f"{msg} {selected_profile['language_message']}"
+        return jsonify(success=True, allocated=True, message=msg,
                        account=format_vault_status(acc, include_secrets=True),
+                       selected_profile=selected_profile,
                        login_url=login_url or '')
 
     db.session.commit()
@@ -3067,22 +3714,104 @@ def fetch_account():
         if not candidates:
             return jsonify({'success': False, 'message': 'Không còn tài khoản phù hợp trong kho.'}), 404
 
+        def _check_cookie_isolated(cookie_blob):
+            _last_check_details.info = None
+            _last_check_details.auth_url = ""
+            _last_check_details.build_id = ""
+            st, msg = check_netflix_cookie_live(cookie_blob)
+            return (
+                st,
+                msg,
+                getattr(_last_check_details, 'info', None),
+                getattr(_last_check_details, 'auth_url', ''),
+                getattr(_last_check_details, 'build_id', ''),
+            )
+
+        known_candidates = [c for c in candidates if c.has_viewing_history]
+        unknown_candidates = [c for c in candidates if not c.has_viewing_history]
+        fresh_live_map = {}
+
+        # Nếu chưa có đủ tài khoản đã biết lịch sử xem, quét nhanh tối đa FETCH_VIEWING_SCAN_LIMIT acc để so sánh ngày xem xa nhất
+        if len(candidates) > 1 and unknown_candidates and len(known_candidates) < FETCH_VIEWING_SCAN_LIMIT:
+            scan_budget = min(len(unknown_candidates), FETCH_VIEWING_SCAN_LIMIT)
+            to_scan = unknown_candidates[:scan_budget]
+
+            # Kiểm tra acc đầu tiên trước để dừng sớm nếu hệ thống Netflix đang lỗi (outage)
+            first_cand = to_scan[0]
+            check_started = time.perf_counter()
+            st0, msg0, info0, auth0, build0 = _check_cookie_isolated(first_cand.cookies)
+            durations['check'] = durations.get('check', 0) + (time.perf_counter() - check_started)
+
+            locked0 = (AccountVault.unassigned_candidates(plan).filter_by(id=first_cand.id)
+                       .populate_existing().with_for_update().first())
+            if locked0 is None:
+                return jsonify(success=False, vault_checks=vault_checks,
+                               message="Trạng thái kho đã thay đổi. Yêu cầu này chưa cấp tài khoản."), 409
+            locked0.record_check(st0)
+            if info0:
+                locked0.record_account_info(info0)
+            db.session.commit()
+            if st0 == 'UNKNOWN':
+                if current_user.role == 'admin':
+                    vault_checks.append(format_vault_check(locked0))
+                return jsonify(success=False, account_id=locked0.id if current_user.role == 'admin' else None,
+                               subscription_label=locked0.subscription_label, vault_checks=vault_checks,
+                               message=f"{msg0} Yêu cầu này chưa cấp tài khoản."), 503
+            if st0 == 'LIVE':
+                fresh_live_map[locked0.id] = (msg0, info0, auth0, build0)
+            elif current_user.role == 'admin':
+                vault_checks.append(format_vault_check(locked0))
+
+            # Quét song song các acc còn lại trong batch so sánh (chỉ HTTP thuần, không chạm DB trong worker)
+            rest_scan = to_scan[1:]
+            if rest_scan:
+                batch_started = time.perf_counter()
+                scan_inputs = [(c.id, c.cookies) for c in rest_scan]
+                with ThreadPoolExecutor(max_workers=len(scan_inputs)) as executor:
+                    futures = [(cid, executor.submit(_check_cookie_isolated, ck)) for cid, ck in scan_inputs]
+                    scan_results = [(cid, fut.result()) for cid, fut in futures]
+                durations['check'] = durations.get('check', 0) + (time.perf_counter() - batch_started)
+
+                for cid, (st, msg, info, auth_u, build_i) in scan_results:
+                    locked = (AccountVault.unassigned_candidates(plan).filter_by(id=cid)
+                              .populate_existing().with_for_update().first())
+                    if locked is None:
+                        continue
+                    locked.record_check(st)
+                    if info:
+                        locked.record_account_info(info)
+                    db.session.commit()
+                    if st == 'LIVE':
+                        fresh_live_map[locked.id] = (msg, info, auth_u, build_i)
+                    elif current_user.role == 'admin':
+                        vault_checks.append(format_vault_check(locked))
+
+            # Tải lại danh sách khả dụng sau khi đã cập nhật lịch sử xem và sắp xếp ưu tiên ngày xem xa nhất trước
+            candidates = AccountVault.unassigned_candidates(plan).order_by(AccountVault.id.asc()).all()
+
+        # Sắp xếp ưu tiên: Chưa xem -> Ngày xem xa nhất (VD 03/02/2026 trước 04/12/2026) -> Chưa có dữ liệu xem
+        candidates.sort(key=lambda acc: acc.viewing_priority_key)
+
         for acc in candidates:
             candidate_id = acc.id
-            check_started = time.perf_counter()
-            _last_check_details.info = None
-            status_code, check_msg = check_netflix_cookie_live(acc.cookies)
-            account_info = getattr(_last_check_details, 'info', None)
-            durations['check'] = durations.get('check', 0) + (time.perf_counter() - check_started)
+            if candidate_id in fresh_live_map:
+                check_msg, account_info, auth_url, build_id = fresh_live_map[candidate_id]
+                status_code = 'LIVE'
+            else:
+                check_started = time.perf_counter()
+                status_code, check_msg, account_info, auth_url, build_id = _check_cookie_isolated(acc.cookies)
+                durations['check'] = durations.get('check', 0) + (time.perf_counter() - check_started)
+
             # Check ownership again after waiting for the external service.
             acc = (AccountVault.unassigned_candidates(plan).filter_by(id=candidate_id)
                    .populate_existing().with_for_update().first())
             if acc is None:
                 return jsonify(success=False, vault_checks=vault_checks,
                                message="Trạng thái kho đã thay đổi. Yêu cầu này chưa cấp tài khoản."), 409
-            acc.record_check(status_code)
-            if account_info:
-                acc.record_account_info(account_info)
+            if candidate_id not in fresh_live_map:
+                acc.record_check(status_code)
+                if account_info:
+                    acc.record_account_info(account_info)
             if status_code == 'UNKNOWN':
                 db.session.commit()
                 if current_user.role == 'admin':
@@ -3094,14 +3823,25 @@ def fetch_account():
             if status_code == 'LIVE':
                 allocate_vault_account(acc)
 
+                lang_started = time.perf_counter()
+                selected_profile = _apply_profile_language_for_allocation(
+                    acc, account_info, auth_url=auth_url, build_id=build_id
+                )
+                durations['language'] = time.perf_counter() - lang_started
+
                 link_started = time.perf_counter()
                 login_url = get_netflix_login_url(acc.cookies)
                 durations['link'] = time.perf_counter() - link_started
 
+                msg = f'Lấy tài khoản thành công. {check_msg}'
+                if selected_profile and selected_profile.get('language_message'):
+                    msg = f"{msg} {selected_profile['language_message']}"
+
                 return jsonify({
                     'success': True,
-                    'message': f'Lấy tài khoản thành công. {check_msg}',
+                    'message': msg,
                     'account': format_vault_status(acc, include_secrets=True),
+                    'selected_profile': selected_profile,
                     'vault_checks': vault_checks,
                     'login_url': login_url or ''
                 })

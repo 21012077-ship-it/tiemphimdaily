@@ -940,6 +940,143 @@ class AccessTests(unittest.TestCase):
                 m.AccountVault.query.filter(m.AccountVault.email.in_(emails)).delete()
                 m.db.session.commit()
 
+    def test_fetch_account_prioritizes_oldest_viewing_history_and_switches_profile_to_vietnamese(self):
+        m = self.module
+        from datetime import datetime as dt
+
+        # 1. Per-profile viewing activity collection selects quietest non-kids profile
+        class FakeViewingResp:
+            def __init__(self, url, payload):
+                self.url = url
+                self.ok = True
+                self.text = ""
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        ts_feb = int(dt(2026, 2, 3, 12, 0).timestamp() * 1000)
+        ts_jan = int(dt(2026, 1, 10, 12, 0).timestamp() * 1000)
+
+        class FakeViewingSession:
+            def get(self, url, params=None, **_kwargs):
+                guid = (params or {}).get("guid", "")
+                if guid == "GUID_ACTIVE_000001":
+                    return FakeViewingResp(url, {"viewedItems": [{"date": ts_feb, "title": "Movie A"}]})
+                if guid == "GUID_QUIET_0000002":
+                    return FakeViewingResp(url, {"viewedItems": [{"date": ts_jan, "title": "Movie B"}]})
+                if guid == "GUID_KIDS_00000003":
+                    return FakeViewingResp(url, {"viewedItems": []})
+                return FakeViewingResp(url, {"viewedItems": []})
+
+        viewing = m._collect_viewing_activity_http(
+            FakeViewingSession(),
+            [
+                {"guid": "GUID_ACTIVE_000001", "name": "Anna", "is_kids": False},
+                {"guid": "GUID_QUIET_0000002", "name": "Minh", "is_kids": False},
+                {"guid": "GUID_KIDS_00000003", "name": "Kids", "is_kids": True},
+            ],
+            build_id="v12345678",
+        )
+        self.assertEqual(viewing["last_watched"], "03/02/2026")
+        self.assertEqual(viewing["last_watched_iso"], "2026-02-03")
+        self.assertEqual(viewing["target_profile"]["guid"], "GUID_QUIET_0000002")
+        self.assertEqual(viewing["target_profile"]["name"], "Minh")
+        self.assertEqual(viewing["target_profile"]["last_watched"], "10/01/2026")
+
+        # 2. HTTP language switcher uses /settings/language/<guid> without Playwright
+        class FakeLangResp:
+            url = "https://www.netflix.com/YourAccount"
+            ok = True
+            text = "<html><body>Tiếng Việt</body></html>"
+
+        with patch.object(m.requests, "Session") as sess_cls, patch.object(m, "sync_playwright") as pw:
+            sess_cls.return_value.post.return_value = FakeLangResp()
+            ok, msg = m.switch_netflix_profile_to_vietnamese(
+                "NetflixId=abc; SecureNetflixId=def",
+                profile_guid="GUID_QUIET_0000002",
+                profile_name="Minh",
+                auth_url="AUTH_TOKEN_XYZ_123",
+                build_id="v12345678",
+            )
+            self.assertTrue(ok)
+            self.assertIn("Tiếng Việt", msg)
+            post_args = sess_cls.return_value.post.call_args
+            self.assertIn("/settings/language/GUID_QUIET_0000002", post_args.args[0])
+            self.assertEqual(post_args.kwargs["data"]["language"], "vi")
+            pw.assert_not_called()
+
+        # 3. /fetch_account picks account watched on 3-2-2026 over account watched on 4-12-2026
+        client = self.web.test_client()
+        client.post("/login", data={"username": "test-admin", "password": self.password})
+        emails = ["recent-dec@example.invalid", "older-feb@example.invalid"]
+        with self.web.app_context():
+            acc_recent = m.AccountVault(
+                email=emails[0], password="pw1", plan="Premium",
+                cookies="NetflixId=recent; SecureNetflixId=s1;", status="Chưa Check",
+            )
+            acc_older = m.AccountVault(
+                email=emails[1], password="pw2", plan="Premium",
+                cookies="NetflixId=older; SecureNetflixId=s2;", status="Chưa Check",
+            )
+            m.db.session.add_all([acc_recent, acc_older])
+            m.db.session.commit()
+            recent_id, older_id = acc_recent.id, acc_older.id
+
+        def fake_check(cookie_text):
+            if "recent" in cookie_text:
+                m._last_check_details.info = {
+                    "status": "Active",
+                    "plan": "Premium",
+                    "profiles": ["John"],
+                    "last_watched": "04/12/2026",
+                    "last_watched_iso": "2026-12-04",
+                    "target_profile": {"guid": "GUID_JOHN_0000001", "name": "John", "last_watched": "04/12/2026"},
+                }
+                m._last_check_details.auth_url = "AUTH_RECENT_12345"
+                return "LIVE", "Cookie hoạt động."
+            m._last_check_details.info = {
+                "status": "Active",
+                "plan": "Premium",
+                "profiles": ["Anna", "Minh"],
+                "last_watched": "03/02/2026",
+                "last_watched_iso": "2026-02-03",
+                "target_profile": {"guid": "GUID_MINH_0000002", "name": "Minh", "last_watched": "10/01/2026"},
+            }
+            m._last_check_details.auth_url = "AUTH_OLDER_12345"
+            return "LIVE", "Cookie hoạt động."
+
+        try:
+            with patch.object(m, "check_netflix_cookie_live", side_effect=fake_check), patch.object(
+                m, "switch_netflix_profile_to_vietnamese", return_value=(True, "Đã đổi hồ sơ 'Minh' sang Tiếng Việt.")
+            ) as mock_lang, patch.object(
+                m, "get_netflix_login_url", return_value="https://netflix.com/?nftoken=OLDEST_TOKEN"
+            ):
+                res = client.post("/fetch_account", json={"plan": "Premium"})
+
+            self.assertEqual(res.status_code, 200)
+            body = res.get_json()
+            self.assertTrue(body["success"])
+            # Must pick older-feb (03/02/2026) even though recent-dec (04/12/2026) had lower DB id!
+            self.assertEqual(body["account"]["id"], older_id)
+            self.assertEqual(body["account"]["email"], "older-feb@example.invalid")
+            self.assertEqual(body["account"]["last_watched_label"], "03/02/2026")
+            self.assertEqual(body["selected_profile"]["name"], "Minh")
+            self.assertTrue(body["selected_profile"]["language_switched"])
+            mock_lang.assert_called_once()
+            self.assertEqual(mock_lang.call_args.kwargs["profile_guid"], "GUID_MINH_0000002")
+            self.assertEqual(mock_lang.call_args.kwargs["profile_name"], "Minh")
+
+            with self.web.app_context():
+                self.assertFalse(m.db.session.get(m.AccountVault, recent_id).is_allocated)
+                self.assertEqual(m.db.session.get(m.AccountVault, recent_id).last_watched_label, "04/12/2026")
+                self.assertTrue(m.db.session.get(m.AccountVault, older_id).is_allocated)
+                self.assertEqual(m.db.session.get(m.AccountVault, older_id).last_watched_label, "03/02/2026")
+        finally:
+            with self.web.app_context():
+                m.AccountVault.query.filter(m.AccountVault.email.in_(emails)).delete()
+                m.db.session.commit()
+
 
 if __name__ == "__main__":
     unittest.main()

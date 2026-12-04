@@ -1064,9 +1064,9 @@
                                     </td>
                                     <td class="p-4 text-center text-xs">
                                         <div id="vault-subscription-{{ acc.id }}" class="{{ 'font-bold text-green-700' if acc.last_subscription_result == 'LIVE' else '' }}">{{ acc.subscription_label }}</div>
-                                        <div id="vault-meta-{{ acc.id }}" class="text-[11px] text-gray-500 mt-0.5 {% if not info %}hidden{% endif %}">
-                                            {% if info %}
-                                                {{ [info.get('region'), info.get('next_billing')]|select|join(' · ') }}
+                                        <div id="vault-meta-{{ acc.id }}" class="text-[11px] text-gray-500 mt-0.5 {% if not info and not acc.last_watched_label %}hidden{% endif %}">
+                                            {% if info or acc.last_watched_label %}
+                                                {{ [info.get('region') if info else None, info.get('next_billing') if info else None, ('Xem: ' + acc.last_watched_label) if acc.last_watched_label else None]|select|join(' · ') }}
                                             {% endif %}
                                         </div>
                                     </td>
@@ -1293,6 +1293,17 @@
                             <i class="far fa-copy"></i>
                         </button>
                     </div>
+                </div>
+
+                <div id="fetch_profile_lang_container" class="hidden rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 text-xs">
+                    <div class="flex items-center justify-between gap-2">
+                        <div class="font-bold text-emerald-900 flex items-center gap-1.5">
+                            <i class="fas fa-language text-emerald-600"></i>
+                            <span>Hồ sơ ưu tiên: <span id="fetch_target_profile_name" class="font-black"></span></span>
+                        </div>
+                        <span id="fetch_target_profile_badge" class="px-2 py-0.5 rounded-full text-[11px] font-bold"></span>
+                    </div>
+                    <div id="fetch_target_profile_meta" class="text-emerald-800/90 mt-1"></div>
                 </div>
 
                 <div id="fetch_account_info_container" class="hidden">
@@ -2199,7 +2210,8 @@
                     row.dataset.infoText = account.account_info_text || '';
                     const metaEl = document.getElementById('vault-meta-' + account.id);
                     const info = account.account_info || {};
-                    const metaParts = [info.region, info.next_billing].filter(Boolean);
+                    const watchedLabel = account.last_watched_label || info.last_watched || '';
+                    const metaParts = [info.region, info.next_billing, watchedLabel ? `Xem: ${watchedLabel}` : ''].filter(Boolean);
                     if (metaEl) {
                         metaEl.textContent = metaParts.join(' · ');
                         metaEl.classList.toggle('hidden', metaParts.length === 0);
@@ -2214,7 +2226,7 @@
             filterVaultAccounts();
         }
 
-        function showFetchedAccount({ account, login_url }) {
+        function showFetchedAccount({ account, login_url, selected_profile }) {
             document.getElementById('fetch_account_id').value = account.id || '';
             document.getElementById('fetch_email').value = account.email || '';
             document.getElementById('fetch_pass').value = account.password || '';
@@ -2222,6 +2234,36 @@
             document.getElementById('fetch_assigned_to').value = '';
             document.getElementById('fetch_login_url').value = login_url || '';
             document.getElementById('fetch_login_url_container').classList.toggle('hidden', !login_url);
+
+            const profileBox = document.getElementById('fetch_profile_lang_container');
+            if (profileBox) {
+                const sp = selected_profile || null;
+                const watched = sp?.last_watched || account.last_watched_label || '';
+                if (sp || watched) {
+                    const nameEl = document.getElementById('fetch_target_profile_name');
+                    const badgeEl = document.getElementById('fetch_target_profile_badge');
+                    const metaEl = document.getElementById('fetch_target_profile_meta');
+                    nameEl.textContent = sp?.name || 'Mặc định';
+                    if (sp?.language_switched) {
+                        badgeEl.textContent = 'Đã đổi Tiếng Việt';
+                        badgeEl.className = 'px-2 py-0.5 rounded-full text-[11px] font-bold bg-green-100 text-green-700';
+                    } else if (sp) {
+                        badgeEl.textContent = 'Chưa đổi tự động';
+                        badgeEl.className = 'px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800';
+                    } else {
+                        badgeEl.textContent = '';
+                        badgeEl.className = 'hidden';
+                    }
+                    const parts = [];
+                    if (watched) parts.push(`Xem gần nhất: ${watched}`);
+                    if (sp?.language_message) parts.push(sp.language_message);
+                    metaEl.textContent = parts.join(' · ');
+                    profileBox.classList.remove('hidden');
+                } else {
+                    profileBox.classList.add('hidden');
+                }
+            }
+
             const infoText = account.account_info_text || '';
             document.getElementById('fetch_account_info').value = infoText;
             document.getElementById('fetch_account_info_container').classList.toggle('hidden', !infoText);
