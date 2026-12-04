@@ -12,4 +12,4 @@ RUN apt-get update \
 
 COPY . .
 
-CMD ["gunicorn", "--bind", "0.0.0.0:8080", "--timeout", "120", "app:app"]
+CMD ["gunicorn", "--bind", "0.0.0.0:8080", "--threads", "4", "--timeout", "120", "app:app"]

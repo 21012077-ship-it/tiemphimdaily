@@ -1,6 +1,8 @@
 import os
 import re
 import json
+import html as html_lib
+from html.parser import HTMLParser
 import threading
 import uuid
 import time
@@ -708,6 +710,26 @@ def parse_cookie_blob(cookie_text):
 
     return cookies
 
+def convert_cookies_for_http(raw_cookies):
+    converted = []
+    for c in raw_cookies:
+        if not isinstance(c, dict):
+            continue
+        name = c.get("name")
+        value = c.get("value")
+        domain = c.get("domain") or ".netflix.com"
+        path = c.get("path") or "/"
+        if not all(isinstance(field, str) and field for field in (name, value, domain, path)):
+            continue
+        converted.append({
+            "name": name,
+            "value": value,
+            "domain": domain,
+            "path": path,
+        })
+    return converted
+
+
 def convert_cookies_for_playwright(raw_cookies):
     converted = []
     for c in raw_cookies:
@@ -758,21 +780,21 @@ def log_activity(action, detail=''):
 
 def report_check_error(stage, error):
     reference = uuid.uuid4().hex[:12]
-    # Exception messages from the browser can contain request data.
+    # Exception messages from HTTP/client layers can contain request or cookie data.
     app.logger.warning("vault_check_failed ref=%s stage=%s error_type=%s",
                        reference, stage, type(error).__name__)
     messages = {
-        'startup': 'Không khởi động được trình duyệt kiểm tra.',
+        'startup': 'Không khởi tạo được phiên kiểm tra HTTP.',
         'setup': 'Gặp lỗi khi chuẩn bị lượt kiểm tra.',
         'page': 'Gặp lỗi khi tải hoặc đọc trang kiểm tra.',
         'subscription': 'Chưa xác minh được trạng thái gói.',
         'cleanup': 'Gặp lỗi khi kết thúc lượt kiểm tra.',
     }
     message = messages[stage]
-    if isinstance(error, (PlaywrightTimeoutError, TimeoutError)):
+    if isinstance(error, (requests.exceptions.Timeout, TimeoutError, PlaywrightTimeoutError)):
         message += ' Đã hết thời gian chờ.'
-    elif isinstance(error, PlaywrightError) and 'Target closed' in str(error):
-        message += ' Trình duyệt bị đóng bất ngờ (TargetClosedError).'
+    elif isinstance(error, requests.exceptions.ConnectionError):
+        message += ' Không kết nối được tới Netflix.'
     return 'UNKNOWN', f"{message} Mã đối chiếu: {reference}."
 
 
@@ -1018,7 +1040,7 @@ def _country_code_to_name(code):
     return c
 
 
-def _iter_nested_dicts(obj, max_nodes=8000):
+def _iter_nested_dicts(obj, max_nodes=40000):
     stack = [obj]
     seen = 0
     while stack and seen < max_nodes:
@@ -1453,253 +1475,425 @@ def format_account_info_text(info, fallback_email=""):
     return "\n".join(lines)
 
 
-def _read_page_snapshot(page):
-    """Đọc HTML, body text, runtime JS context và DOM hints an toàn từ trang Playwright."""
-    html = ""
-    raw_body = ""
-    runtime_json = None
-    dom_hints = {}
-    try:
-        candidate_html = page.content()
-        if isinstance(candidate_html, str):
-            html = candidate_html
-    except Exception:
-        pass
-    try:
-        candidate_body = page.inner_text("body")
-        if isinstance(candidate_body, str):
-            raw_body = candidate_body
-    except Exception:
-        pass
-    try:
-        evaluated = page.evaluate("""() => {
-            const out = {
-                runtime: null,
-                dom: { profiles: [], payment_brands: [], payment_text: '', next_billing_text: '', plan_text: '', email: '' }
-            };
-            try {
-                if (window.netflix) {
-                    out.runtime = {
-                        reactContext: window.netflix.reactContext || null,
-                        falcorCache: window.netflix.falcorCache || null,
-                    };
-                }
-            } catch (e) {}
-            try {
-                const profileEls = document.querySelectorAll(
-                    '.profile-name, li.profile .profile-name, a.profile-link .profile-name, ' +
-                    '[data-uia="profile-name"], [data-uia="account-profile-name"], ' +
-                    'li.single-profile h3, [data-uia*="profile-list"] button span, ' +
-                    'ul.choose-profile li a span'
-                );
-                profileEls.forEach(el => {
-                    const t = (el.textContent || '').trim();
-                    if (t && t.length <= 50) out.dom.profiles.push(t);
-                });
-                const emailEl = document.querySelector('[data-uia="account-email"], [data-uia*="email"]');
-                if (emailEl) out.dom.email = (emailEl.textContent || '').trim();
-                const planEl = document.querySelector('[data-uia*="plan-label"], [data-uia*="plan-name"], [data-uia*="membership-plan"]');
-                if (planEl) out.dom.plan_text = (planEl.textContent || '').trim();
-                const payTexts = [];
-                document.querySelectorAll('[data-uia*="payment"], [data-uia*="mop"], [data-uia*="billing"], [data-uia*="card"]').forEach(el => {
-                    const t = (el.textContent || '').trim();
-                    if (t && t.length <= 200) payTexts.push(t);
-                });
-                out.dom.payment_text = payTexts.join('\\n');
-                const nbEl = document.querySelector('[data-uia*="next-billing"], [data-uia*="next-payment"], [data-uia*="billing-date"]');
-                if (nbEl) out.dom.next_billing_text = (nbEl.textContent || '').trim();
-                const brandRe = /(visa|mastercard|master[\\s_-]?card|amex|american[\\s_-]?express|discover|jcb|diners|paypal)/i;
-                document.querySelectorAll('img, svg, [aria-label], [data-uia*="mop"], [data-uia*="payment"]').forEach(el => {
-                    const attrs = [
-                        el.getAttribute && el.getAttribute('alt'),
-                        el.getAttribute && el.getAttribute('aria-label'),
-                        el.getAttribute && el.getAttribute('src'),
-                        el.getAttribute && el.getAttribute('data-uia'),
-                    ];
-                    attrs.forEach(val => {
-                        if (!val) return;
-                        const m = String(val).match(brandRe);
-                        if (m) out.dom.payment_brands.push(m[1].replace(/[_-]+/g, ' '));
-                    });
-                });
-            } catch (e) {}
-            return out;
-        }""")
-        if isinstance(evaluated, dict):
-            runtime_json = evaluated.get("runtime")
-            if isinstance(evaluated.get("dom"), dict):
-                dom_hints = evaluated["dom"]
-    except Exception:
-        pass
-    return html, raw_body, runtime_json, dom_hints
+_HTTP_CHECK_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+_PAYMENT_BRAND_ATTR_RE = re.compile(
+    r'(visa|mastercard|master[\s_-]?card|amex|american[\s_-]?express|discover|jcb|diners|paypal)',
+    re.IGNORECASE,
+)
 
 
-def _collect_netflix_account_info(page, status_code, captured_jsons=None):
-    captured_jsons = captured_jsons if isinstance(captured_jsons, list) else []
-    html, raw_body, runtime_json, dom_hints = _read_page_snapshot(page)
+def _extract_balanced_json_object(text, start_idx):
+    """Tách object JSON cân bằng dấu ngoặc nhọn từ vị trí `{`."""
+    if start_idx < 0 or start_idx >= len(text) or text[start_idx] != '{':
+        return ""
+    depth = 0
+    in_string = False
+    escape = False
+    for idx in range(start_idx, len(text)):
+        ch = text[idx]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == '\\':
+                escape = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == '{':
+                depth += 1
+            elif ch == '}':
+                depth -= 1
+                if depth == 0:
+                    return text[start_idx:idx + 1]
+    return ""
+
+
+def _parse_js_json_literal(raw_json):
+    if not raw_json:
+        return None
+    normalized = re.sub(r'\\x([0-9a-fA-F]{2})', r'\\u00\1', raw_json)
+    normalized = re.sub(r"(?<!\\)((?:\\\\)*)\\'", r"\1'", normalized)
+    try:
+        parsed = json.loads(normalized)
+        return parsed if isinstance(parsed, (dict, list)) else None
+    except Exception:
+        return None
+
+
+def _extract_embedded_runtime_json(html_text):
+    """Đọc các object JSON nhúng trong HTML SSR (`reactContext`, `falcorCache`, script JSON)."""
+    if not isinstance(html_text, str) or not html_text:
+        return None, []
+    runtime = {}
+    extra_jsons = []
+
+    for key, pattern in (
+        ("reactContext", r'(?:window\.)?netflix\.reactContext\s*=\s*'),
+        ("falcorCache", r'(?:window\.)?netflix\.falcorCache\s*=\s*'),
+    ):
+        m = re.search(pattern, html_text)
+        if not m:
+            continue
+        pos = m.end()
+        while pos < len(html_text) and html_text[pos].isspace():
+            pos += 1
+        if pos < len(html_text) and html_text[pos] == '{':
+            raw_obj = _extract_balanced_json_object(html_text, pos)
+            parsed = _parse_js_json_literal(raw_obj)
+            if isinstance(parsed, dict):
+                runtime[key] = parsed
+        elif html_text[pos:pos + 11] == 'JSON.parse(':
+            str_match = re.match(r'JSON\.parse\(\s*(["\'])((?:\\.|(?!\1).)*)\1\s*\)', html_text[pos:])
+            if str_match:
+                try:
+                    raw_inner = str_match.group(2)
+                    if str_match.group(1) == "'":
+                        raw_inner = raw_inner.replace('"', '\\"').replace("\\'", "'")
+                    decoded = json.loads('"' + re.sub(r'\\x([0-9a-fA-F]{2})', r'\\u00\1', raw_inner) + '"')
+                    parsed = json.loads(decoded)
+                    if isinstance(parsed, dict):
+                        runtime[key] = parsed
+                except Exception:
+                    pass
+
+    for m in re.finditer(r'<script[^>]+type=["\']application/json["\'][^>]*>([\s\S]*?)</script>', html_text, re.IGNORECASE):
+        parsed = _parse_js_json_literal(m.group(1).strip())
+        if parsed is not None:
+            extra_jsons.append(parsed)
+
+    return (runtime or None), extra_jsons
+
+
+def _extract_html_text(html_text):
+    if not isinstance(html_text, str) or not html_text:
+        return ""
+    cleaned = re.sub(r'<(script|style|noscript|svg)\b[^>]*>[\s\S]*?</\1>', '\n', html_text, flags=re.IGNORECASE)
+    cleaned = re.sub(r'<br\s*/?>|</(?:p|div|li|tr|h[1-6]|section|article|header|footer|dd|dt)>', '\n', cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r'<[^>]+>', ' ', cleaned)
+    cleaned = html_lib.unescape(cleaned)
+    lines = [' '.join(line.split()) for line in cleaned.splitlines()]
+    return '\n'.join(line for line in lines if line)
+
+
+class _PageDomHintParser(HTMLParser):
+    _BLOCK_TAGS = frozenset({'script', 'style', 'noscript'})
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.profiles = []
+        self.payment_brands = []
+        self.payment_texts = []
+        self.next_billing_text = ""
+        self.plan_text = ""
+        self.email = ""
+        self.has_plan_link = False
+        self._skip_depth = 0
+        self._captures = []
+
+    def handle_starttag(self, tag, attrs):
+        tag_l = tag.lower()
+        if tag_l in self._BLOCK_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+
+        attr_map = {k.lower(): (v or '') for k, v in attrs if k}
+        data_uia = attr_map.get('data-uia', '').lower()
+        cls = attr_map.get('class', '').lower()
+        href = attr_map.get('href', '').lower()
+
+        if tag_l == 'a' and href:
+            if any(p in href for p in ('/cancelplan', '/account/membership/plan', '/changeplan')):
+                self.has_plan_link = True
+
+        if tag_l in ('img', 'svg') or 'aria-label' in attr_map or 'mop' in data_uia or 'payment' in data_uia:
+            for key in ('alt', 'aria-label', 'src', 'data-uia'):
+                val = attr_map.get(key)
+                if not val:
+                    continue
+                m = _PAYMENT_BRAND_ATTR_RE.search(val)
+                if m:
+                    self.payment_brands.append(re.sub(r'[_-]+', ' ', m.group(1)))
+
+        roles = []
+        if 'profile-name' in cls.split() or data_uia in ('profile-name', 'account-profile-name'):
+            roles.append('profile')
+        if data_uia == 'account-email' or 'email' in data_uia:
+            roles.append('email')
+        if any(k in data_uia for k in ('plan-label', 'plan-name', 'membership-plan')):
+            roles.append('plan')
+        if any(k in data_uia for k in ('payment', 'mop', 'billing', 'card')):
+            roles.append('payment')
+        if any(k in data_uia for k in ('next-billing', 'next-payment', 'billing-date')):
+            roles.append('next_billing')
+
+        if roles:
+            self._captures.append([tag_l, roles, []])
+
+    def handle_data(self, data):
+        if self._skip_depth > 0 or not self._captures:
+            return
+        for entry in self._captures:
+            entry[2].append(data)
+
+    def handle_endtag(self, tag):
+        tag_l = tag.lower()
+        if tag_l in self._BLOCK_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0 or not self._captures:
+            return
+        for idx in range(len(self._captures) - 1, -1, -1):
+            if self._captures[idx][0] == tag_l:
+                _, roles, parts = self._captures.pop(idx)
+                text = ' '.join(''.join(parts).split()).strip()
+                if not text:
+                    break
+                if 'profile' in roles and len(text) <= 50:
+                    self.profiles.append(text)
+                if 'email' in roles and not self.email:
+                    self.email = text
+                if 'plan' in roles and not self.plan_text:
+                    self.plan_text = text
+                if 'payment' in roles and len(text) <= 200:
+                    self.payment_texts.append(text)
+                if 'next_billing' in roles and not self.next_billing_text:
+                    self.next_billing_text = text
+                break
+
+
+def _parse_http_page_snapshot(html_text):
+    """Phân tích HTML HTTP thành body text, runtime JSON nhúng và DOM hints."""
+    html_str = html_text if isinstance(html_text, str) else ""
+    raw_body = _extract_html_text(html_str)
+    runtime_json, extra_jsons = _extract_embedded_runtime_json(html_str)
+    dom_hints = {
+        "profiles": [],
+        "payment_brands": [],
+        "payment_text": "",
+        "next_billing_text": "",
+        "plan_text": "",
+        "email": "",
+        "has_plan_link": False,
+    }
+    if html_str:
+        try:
+            parser = _PageDomHintParser()
+            parser.feed(html_str)
+            parser.close()
+            dom_hints = {
+                "profiles": parser.profiles,
+                "payment_brands": parser.payment_brands,
+                "payment_text": "\n".join(parser.payment_texts),
+                "next_billing_text": parser.next_billing_text,
+                "plan_text": parser.plan_text,
+                "email": parser.email,
+                "has_plan_link": parser.has_plan_link,
+            }
+        except Exception:
+            pass
+    return html_str, raw_body, runtime_json, dom_hints, extra_jsons
+
+
+def _extract_first_bool(objs, keys):
+    for obj in objs:
+        for d in _iter_nested_dicts(obj):
+            for k in keys:
+                val = d.get(k)
+                if isinstance(val, dict) and "value" in val:
+                    val = val["value"]
+                if isinstance(val, bool):
+                    return val
+    return None
+
+
+def _collect_netflix_account_info(session, initial_html, status_code, initial_snapshot=None):
+    """Trích xuất thông tin chi tiết bằng HTTP keep-alive (không dùng trình duyệt)."""
+    if initial_snapshot is not None:
+        html_str, raw_body, runtime_json, dom_hints, extra_jsons = initial_snapshot
+    else:
+        html_str, raw_body, runtime_json, dom_hints, extra_jsons = _parse_http_page_snapshot(initial_html)
+
     info = extract_netflix_account_info(
-        html=html,
+        html=html_str,
         body_text=raw_body,
         runtime_json=runtime_json,
         dom_hints=dom_hints,
         status_code=status_code,
-        extra_jsons=captured_jsons,
+        extra_jsons=extra_jsons,
     )
 
-    # Nếu đang có HTML thật (không phải mock), kiểm tra thêm trang con để lấy đủ Profiles, Payment, Next Billing, Email
-    if not (isinstance(html, str) and len(html) > 100):
+    if not (session is not None and isinstance(html_str, str) and len(html_str) > 100):
         return info
 
-    def visit_and_merge(url, wait_selector=None):
+    def fetch_and_merge(url):
         nonlocal info
         try:
-            resp = page.goto(url, wait_until="domcontentloaded", timeout=15000)
-            if wait_selector:
-                try:
-                    page.wait_for_selector(wait_selector, timeout=5000)
-                except Exception:
-                    pass
-            time.sleep(2.0)
-            if resp and resp.ok and "login" not in (page.url or "").lower():
-                sub_html, sub_body, sub_rt, sub_dom = _read_page_snapshot(page)
+            resp = session.get(url, allow_redirects=True, timeout=10)
+            if resp and resp.ok and "login" not in (resp.url or "").lower():
+                sub_html, sub_body, sub_rt, sub_dom, sub_extra = _parse_http_page_snapshot(resp.text)
                 extra = extract_netflix_account_info(
                     html=sub_html,
                     body_text=sub_body,
                     runtime_json=sub_rt,
                     dom_hints=sub_dom,
                     status_code=status_code,
-                    extra_jsons=captured_jsons,
+                    extra_jsons=sub_extra,
                 )
                 info = merge_account_info(info, extra)
         except Exception:
             pass
 
     if not all(info.get(k) for k in ("plan", "payment", "next_billing", "member_since")):
-        visit_and_merge(
-            "https://www.netflix.com/account/membership",
-            wait_selector='[data-uia*="payment"], [data-uia*="next-billing"], [data-uia*="plan"]',
-        )
+        fetch_and_merge("https://www.netflix.com/account/membership")
 
-    # Trang /YourAccount thường chỉ có 1 profile đang chọn -> luôn mở /profiles/manage để lấy đủ toàn bộ hồ sơ
     if len(info.get("profiles") or []) <= 1:
-        visit_and_merge(
-            "https://www.netflix.com/profiles/manage",
-            wait_selector='.profile-name, [data-uia="profile-name"]',
-        )
+        fetch_and_merge("https://www.netflix.com/profiles/manage")
     if len(info.get("profiles") or []) <= 1:
-        visit_and_merge(
-            "https://www.netflix.com/account/profiles",
-            wait_selector='[data-uia="account-profile-name"], [data-uia*="profile"]',
-        )
+        fetch_and_merge("https://www.netflix.com/account/profiles")
 
     if not info.get("email"):
-        visit_and_merge(
-            "https://www.netflix.com/account/security",
-            wait_selector='[data-uia="account-email"], [data-uia*="email"]',
-        )
+        fetch_and_merge("https://www.netflix.com/account/security")
 
     return info
 
 
 def check_netflix_cookie_live(cookie_text):
     _last_check_details.info = None
-    cookies = convert_cookies_for_playwright(parse_cookie_blob(cookie_text))
+    cookies = convert_cookies_for_http(parse_cookie_blob(cookie_text))
     if not cookies:
         return 'DEAD', "Cookie rỗng hoặc sai định dạng."
 
+    cookie_names_lower = {c["name"].lower() for c in cookies}
+    has_netflix_id = "netflixid" in cookie_names_lower
+
     stage = 'startup'
     try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
-            try:
-                stage = 'setup'
-                context = browser.new_context(
-                    viewport={"width": 1400, "height": 900},
-                    locale="en-US",
-                    extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
-                )
-                context.add_cookies(cookies)
-                page = context.new_page()
+        session = requests.Session()
+        try:
+            stage = 'setup'
+            session.headers.update(_HTTP_CHECK_HEADERS)
+            for c in cookies:
+                session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
 
-                captured_jsons = []
+            stage = 'page'
+            response = session.get(
+                "https://www.netflix.com/YourAccount",
+                allow_redirects=True,
+                timeout=15,
+            )
+            if response is None:
+                return 'UNKNOWN', "Netflix không trả về trang kiểm tra thành công."
 
-                def _capture_json_response(resp):
-                    try:
-                        url = (resp.url or "").lower()
-                        if "netflix.com" not in url:
-                            return
-                        if not any(k in url for k in ("graphql", "pathevaluator", "account", "member", "profile", "shakti")):
-                            return
-                        ctype = (resp.headers.get("content-type") or "").lower()
-                        if "json" not in ctype:
-                            return
-                        if len(captured_jsons) >= 25:
-                            return
-                        data = resp.json()
-                        if isinstance(data, (dict, list)):
-                            captured_jsons.append(data)
-                    except Exception:
-                        pass
+            location = urllib.parse.urlsplit(response.url or "")
+            if location.hostname not in ('netflix.com', 'www.netflix.com'):
+                return 'UNKNOWN', "Netflix không trả về trang kiểm tra thành công."
+            path = location.path.lower().strip('/').split('/')
 
+            # Nếu bị chuyển sang login nhưng có NetflixId, thử đổi NFToken qua API (hữu ích khi thiếu hoặc cũ SecureNetflixId)
+            if ('login' in path or 'signin' in path) and has_netflix_id:
+                login_url = get_netflix_login_url(cookie_text, _http_get=session.get)
+                if login_url:
+                    parsed_login = urllib.parse.urlsplit(login_url)
+                    token = urllib.parse.parse_qs(parsed_login.query).get("nftoken", [""])[0]
+                    if token:
+                        response = session.get(
+                            f"https://www.netflix.com/YourAccount?nftoken={urllib.parse.quote(token, safe='')}",
+                            allow_redirects=True,
+                            timeout=15,
+                        )
+                        if response is None:
+                            return 'UNKNOWN', "Netflix không trả về trang kiểm tra thành công."
+                        location = urllib.parse.urlsplit(response.url or "")
+                        if location.hostname not in ('netflix.com', 'www.netflix.com'):
+                            return 'UNKNOWN', "Netflix không trả về trang kiểm tra thành công."
+                        path = location.path.lower().strip('/').split('/')
+
+            if 'login' in path or 'signin' in path:
+                return 'DEAD', "Cookie đã hết hiệu lực, Netflix yêu cầu đăng nhập lại."
+            if not response.ok:
+                return 'UNKNOWN', "Netflix không trả về trang kiểm tra thành công."
+
+            stage = 'subscription'
+            snapshot = _parse_http_page_snapshot(response.text)
+            html_str, raw_body, runtime_json, dom_hints, extra_jsons = snapshot
+            json_objs = ([runtime_json] if isinstance(runtime_json, dict) else []) + extra_jsons
+            membership_status = str(_extract_first_scalar(json_objs, ("membershipStatus",)) or "").strip().upper()
+            if not membership_status and html_str:
+                ms_match = re.search(r'"membershipStatus"\s*:\s*"([A-Z_]+)"', _decode_netflix_escapes(html_str))
+                if ms_match:
+                    membership_status = ms_match.group(1).upper()
+            if membership_status == "ANONYMOUS":
+                return 'DEAD', "Cookie đã hết hiệu lực, Netflix yêu cầu đăng nhập lại."
+
+            body = ' '.join(raw_body.lower().split())
+            inactive_signals = (
+                "account is on hold", "account is paused", "account suspended",
+                "membership is paused", "membership has ended", "account is no longer active",
+                "we can't process your payment", "payment is past due", "unpause now", "finish sign-up",
+                "tài khoản đang bị tạm ngưng", "tài khoản của bạn bị tạm ngưng",
+                "lỗi thanh toán", "không thể xử lý khoản thanh toán", "hoàn tất đăng ký",
+                "tu cuenta está suspendida", "sua conta está suspensa",
+                "votre compte est suspendu", "zahlung fehlgeschlagen",
+                "не удалось обработать ваш платеж", "betaling niet verwerken",
+                "无法处理您的付款", "無法處理您的付款", "お支払いを処理できません",
+                "결제를 처리할 수 없습니다", "भुगतान को प्रोसेस नहीं", "לא הצלחנו לעבד את התשלום",
+            )
+            inactive_statuses = (
+                "FORMER_MEMBER", "NEVER_MEMBER", "PAUSED", "ON_HOLD",
+                "CANCELLED", "CANCELED", "SUSPENDED",
+            )
+            is_inactive = (
+                any(signal in body for signal in inactive_signals)
+                or membership_status in inactive_statuses
+                or _extract_first_bool(json_objs, ("isOnHold", "isPaymentHold", "isFormerMember")) is True
+            )
+            if is_inactive:
                 try:
-                    page.on("response", _capture_json_response)
+                    _last_check_details.info = _collect_netflix_account_info(
+                        session, html_str, 'EXPIRED', initial_snapshot=snapshot
+                    )
                 except Exception:
-                    pass
+                    _last_check_details.info = None
+                return 'EXPIRED', "Netflix báo gói đã hết hạn, tạm ngưng hoặc có lỗi thanh toán."
 
-                stage = 'page'
-                response = page.goto("https://www.netflix.com/YourAccount",
-                                     wait_until="domcontentloaded", timeout=60000)
-                time.sleep(4)
-                location = urllib.parse.urlsplit(page.url)
-                if location.hostname not in ('netflix.com', 'www.netflix.com'):
-                    return 'UNKNOWN', "Netflix không trả về trang kiểm tra thành công."
-                path = location.path.lower().strip('/').split('/')
-                if 'login' in path or 'signin' in path:
-                    return 'DEAD', "Cookie đã hết hiệu lực, Netflix yêu cầu đăng nhập lại."
-                if response is None or not response.ok:
-                    return 'UNKNOWN', "Netflix không trả về trang kiểm tra thành công."
-
-                stage = 'subscription'
-                body = ' '.join(page.inner_text("body").lower().split())
-                inactive_signals = (
-                    "account is on hold", "account is paused", "account suspended",
-                    "membership is paused", "membership has ended", "account is no longer active",
-                    "we can't process your payment", "payment is past due", "unpause now", "finish sign-up",
-                    "tài khoản đang bị tạm ngưng", "tài khoản của bạn bị tạm ngưng",
-                    "lỗi thanh toán", "không thể xử lý khoản thanh toán", "hoàn tất đăng ký",
-                    "tu cuenta está suspendida", "sua conta está suspensa",
-                    "votre compte est suspendu", "zahlung fehlgeschlagen",
-                    "не удалось обработать ваш платеж", "betaling niet verwerken",
-                    "无法处理您的付款", "無法處理您的付款", "お支払いを処理できません",
-                    "결제를 처리할 수 없습니다", "भुगतान को प्रोसेस नहीं", "לא הצלחנו לעבד את התשלום",
+            if 'youraccount' in path or 'account' in path:
+                active_signals = (
+                    "next payment", "next billing date", "undo cancel request",
+                    "ngày thanh toán tiếp theo", "khoản thanh toán tiếp theo", "hủy yêu cầu hủy",
                 )
-                if any(signal in body for signal in inactive_signals):
+                is_active = (
+                    any(signal in body for signal in active_signals)
+                    or bool(dom_hints.get("has_plan_link"))
+                    or membership_status == "CURRENT_MEMBER"
+                    or _extract_first_bool(json_objs, ("isCurrentMember",)) is True
+                )
+                if is_active:
                     try:
-                        _last_check_details.info = _collect_netflix_account_info(page, 'EXPIRED', captured_jsons)
+                        _last_check_details.info = _collect_netflix_account_info(
+                            session, html_str, 'LIVE', initial_snapshot=snapshot
+                        )
                     except Exception:
                         _last_check_details.info = None
-                    return 'EXPIRED', "Netflix báo gói đã hết hạn, tạm ngưng hoặc có lỗi thanh toán."
-
-                if 'youraccount' in path or 'account' in path:
-                    active_signals = (
-                        "next payment", "next billing date", "undo cancel request",
-                        "ngày thanh toán tiếp theo", "khoản thanh toán tiếp theo", "hủy yêu cầu hủy",
-                    )
-                    plan_links = page.locator('a[href*="/cancelplan" i], '
-                                              'a[href*="/account/membership/plan" i], '
-                                              'a[href*="/changeplan" i]').all()
-                    if any(signal in body for signal in active_signals) or any(link.is_visible() for link in plan_links):
-                        try:
-                            _last_check_details.info = _collect_netflix_account_info(page, 'LIVE', captured_jsons)
-                        except Exception:
-                            _last_check_details.info = None
-                        return 'LIVE', "Cookie hoạt động và gói cước còn hiệu lực."
-                return 'UNKNOWN', "Chưa xác minh được trạng thái gói trên Netflix."
-            finally:
-                try:
-                    browser.close()
-                except Exception as error:
-                    report_check_error('cleanup', error)
+                    return 'LIVE', "Cookie hoạt động và gói cước còn hiệu lực."
+            return 'UNKNOWN', "Chưa xác minh được trạng thái gói trên Netflix."
+        finally:
+            try:
+                session.close()
+            except Exception as error:
+                report_check_error('cleanup', error)
     except Exception as error:
         return report_check_error(stage, error)
 
@@ -2749,7 +2943,7 @@ def check_account(item_id):
     return jsonify(success=True, message=message, account=format_vault_status(acc))
 
 
-def get_netflix_login_url(cookie_text):
+def get_netflix_login_url(cookie_text, _http_get=None):
     cookies_list = parse_cookie_blob(cookie_text)
     netflix_id = None
     for c in cookies_list:
@@ -2813,7 +3007,8 @@ def get_netflix_login_url(cookie_text):
     }
 
     try:
-        response = requests.get(
+        http_get = _http_get or requests.get
+        response = http_get(
             API_URL,
             params=QUERY_PARAMS,
             headers=BASE_HEADERS,

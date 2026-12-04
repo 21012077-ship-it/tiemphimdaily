@@ -108,8 +108,8 @@ class AccessTests(unittest.TestCase):
             m.db.session.commit()
             ids = [row.id for row in rows]
 
-        with patch.object(m, "convert_cookies_for_playwright", return_value=[object()]), patch.object(
-            m, "sync_playwright", side_effect=OSError("simulated outage")
+        with patch.object(m, "convert_cookies_for_http", return_value=[{"name": "NetflixId", "value": "x", "domain": ".netflix.com", "path": "/"}]), patch.object(
+            m.requests, "Session", side_effect=OSError("simulated outage")
         ) as offline:
             with self.assertLogs(m.app.logger, level="WARNING") as logs:
                 result = client.post("/fetch_account", json={"plan": "Standard"})
@@ -117,7 +117,7 @@ class AccessTests(unittest.TestCase):
             self.assertFalse(result.get_json()["success"])
             message = result.get_json()["message"]
             self.assertIn("chưa cấp tài khoản", message)
-            self.assertIn("Không khởi động được trình duyệt", message)
+            self.assertIn("Không khởi tạo được phiên kiểm tra HTTP", message)
             reference = logs.records[0].args[0]
             self.assertRegex(reference, r"^[a-f0-9]{12}$")
             self.assertIn(reference, message)
@@ -169,7 +169,7 @@ class AccessTests(unittest.TestCase):
 
     def test_subscription_timeout_reports_reference_without_request_data(self):
         m = self.module
-        error = m.PlaywrightTimeoutError("sensitive-test-data")
+        error = m.requests.exceptions.Timeout("sensitive-test-data")
         with self.assertLogs(m.app.logger, level="WARNING") as logs:
             result, message = m.report_check_error("subscription", error)
         self.assertEqual(result, "UNKNOWN")
@@ -181,29 +181,50 @@ class AccessTests(unittest.TestCase):
     def test_cookie_check_requires_evidence_of_account_and_plan_status(self):
         m = self.module
         cases = [
-            ("/vn/login?next=/account", True, "Sign in", False, "DEAD"),
-            ("/account", True, "Next payment\nDecember 5\nUpdate payment method", False, "LIVE"),
-            ("/account", True, "Premium", True, "LIVE"),
-            ("/account", True, "Next payment\nYour account is on hold", True, "EXPIRED"),
-            ("/account", True, "Manage payment method\nRestart your membership", False, "UNKNOWN"),
-            ("/account", False, "Next payment", True, "UNKNOWN"),
-            ("/", True, "Netflix", False, "UNKNOWN"),
+            ("/vn/login?next=/account", True, "<html><body>Sign in</body></html>", "DEAD"),
+            ("/account", True, "<html><body>Next payment<br>December 5<br>Update payment method</body></html>", "LIVE"),
+            ("/account", True, '<html><body>Premium <a href="/changeplan">Change plan</a></body></html>', "LIVE"),
+            ("/account", True, '<html><script>netflix.reactContext = {"models":{"userInfo":{"data":{"membershipStatus":"CURRENT_MEMBER"}}}};</script><body>Account</body></html>', "LIVE"),
+            ("/account", True, '<html><script>netflix.reactContext = {"models":{"userInfo":{"data":{"membershipStatus":"FORMER_MEMBER"}}}};</script><body>Account</body></html>', "EXPIRED"),
+            ("/account", True, '<html><body>Next payment<br>Your account is on hold <a href="/cancelplan">Cancel</a></body></html>', "EXPIRED"),
+            ("/account", True, "<html><body>Manage payment method<br>Restart your membership</body></html>", "UNKNOWN"),
+            ("/account", False, '<html><body>Next payment <a href="/changeplan">Change</a></body></html>', "UNKNOWN"),
+            ("/", True, "<html><body>Netflix</body></html>", "UNKNOWN"),
         ]
-        with patch.object(m, "sync_playwright") as playwright, patch.object(m.time, "sleep"):
-            browser = playwright.return_value.__enter__.return_value.chromium.launch.return_value
-            page = browser.new_context.return_value.new_page.return_value
-            plan_link = page.locator.return_value.first
-            page.locator.return_value.all.return_value = [plan_link]
-            for path, http_ok, text, has_plan_link, expected in cases:
-                with self.subTest(path=path, text=text):
-                    page.url = f"https://www.netflix.com{path}"
-                    page.goto.return_value.ok = http_ok
-                    page.inner_text.return_value = text
-                    plan_link.is_visible.return_value = has_plan_link
-                    result, _ = m.check_netflix_cookie_live("NetflixId=test-value")
+
+        class FakeHttpResp:
+            def __init__(self, url, ok, text, json_data=None):
+                self.url = url
+                self.ok = ok
+                self.text = text
+                self._json_data = json_data or {}
+
+            def json(self):
+                return self._json_data
+
+        with patch.object(m.requests, "Session") as session_cls, patch.object(m, "sync_playwright") as playwright:
+            session = session_cls.return_value
+            for path, http_ok, html_body, expected in cases:
+                with self.subTest(path=path, expected=expected):
+                    session.get.return_value = FakeHttpResp(f"https://www.netflix.com{path}", http_ok, html_body)
+                    result, _ = m.check_netflix_cookie_live("NetflixId=test-value; SecureNetflixId=sec-value")
                     self.assertEqual(result, expected)
-            playwright.reset_mock()
+
+            # Fallback to NFToken API when only NetflixId is provided and /YourAccount redirects to /login
+            def nftoken_fallback_get(url, **_kwargs):
+                if "ios.prod.ftl.netflix.com" in url:
+                    return FakeHttpResp(url, True, "", {"value": {"account": {"token": {"default": {"token": "NF_OK_1"}}}}})
+                if "nftoken=NF_OK_1" in url:
+                    return FakeHttpResp("https://www.netflix.com/YourAccount", True, '<html><body>Next payment<br>10 Jan 2027</body></html>')
+                return FakeHttpResp("https://www.netflix.com/login", True, "<html><body>Sign in</body></html>")
+
+            session.get.side_effect = nftoken_fallback_get
+            result, _ = m.check_netflix_cookie_live("NetflixId=only-id")
+            self.assertEqual(result, "LIVE")
+
+            session_cls.reset_mock()
             self.assertEqual(m.check_netflix_cookie_live("[]")[0], "DEAD")
+            session_cls.assert_not_called()
             playwright.assert_not_called()
 
     def test_legacy_allocation_is_independent_of_subscription(self):
@@ -750,19 +771,26 @@ class AccessTests(unittest.TestCase):
             row_id = row.id
 
         try:
-            with patch.object(m, "sync_playwright") as playwright, patch.object(m.time, "sleep"):
-                browser = playwright.return_value.__enter__.return_value.chromium.launch.return_value
-                page = browser.new_context.return_value.new_page.return_value
-                page.url = "https://www.netflix.com/YourAccount"
-                page.goto.return_value.ok = True
-                page.inner_text.return_value = "Next billing date: 18 Dec 2026"
-                page.content.return_value = "<html><body>" + ("x" * 150) + "</body></html>"
-                page.evaluate.return_value = {"runtime": runtime_json, "dom": {}}
-                plan_link = page.locator.return_value.first
-                plan_link.is_visible.return_value = True
-                page.locator.return_value.all.return_value = [plan_link]
+            import json as _json
+            embedded_html = (
+                "<html><head><script>"
+                f"netflix.reactContext = {_json.dumps(runtime_json['reactContext']).replace('@', r'\\x40')};"
+                f"netflix.falcorCache = {_json.dumps(runtime_json['falcorCache'])};"
+                "</script></head><body>"
+                "Next billing date: 18 Dec 2026 "
+                '<a href="/changeplan">Change plan</a>'
+                "</body></html>"
+            )
 
+            class FakeAccountResp:
+                url = "https://www.netflix.com/YourAccount"
+                ok = True
+                text = embedded_html
+
+            with patch.object(m.requests, "Session") as session_cls, patch.object(m, "sync_playwright") as playwright:
+                session_cls.return_value.get.return_value = FakeAccountResp()
                 res = client.post(f"/check_account/{row_id}")
+                playwright.assert_not_called()
 
             self.assertEqual(res.status_code, 200)
             acc_json = res.get_json()["account"]
@@ -809,64 +837,44 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(parsed_ml["payment"], "VISA - 2102 ( 1 CC )")
 
         # Simulate /YourAccount having only 1 active profile (AMJ) and no payment/next_billing,
-        # then /account/membership returning payment & next_billing and /profiles/manage returning all 4 profiles
-        state = {"url": "https://www.netflix.com/YourAccount"}
+        # then /account/membership returning payment & next_billing and /profiles/manage returning all 4 profiles over HTTP
+        initial_html = (
+            '<html><head><script>netflix.reactContext = {'
+            '"models":{'
+            '"userInfo":{"data":{"countryOfSignup":"ES","memberSince":"2020-12-04","emailAddress":"saravarasg011@gmail.com","profileName":"AMJ"}},'
+            '"membership":{"data":{"localizedPlanName":"Premium"}}'
+            '}};</script></head><body>Member since 4 Dec 2020</body></html>'
+        )
+        membership_html = (
+            '<html><body><div data-uia="plan-name">Premium</div>'
+            '<div data-uia="next-billing-date">4 January 2027</div>'
+            '<img alt="VISA" data-uia="mop-logo" /><div data-uia="payment-info">•••• 2102</div></body></html>'
+        )
+        profiles_html = (
+            '<html><body>'
+            '<span class="profile-name">AMJ</span>'
+            '<span class="profile-name">Sara</span>'
+            '<span class="profile-name">Naia</span>'
+            '<span class="profile-name">Ana</span>'
+            '<span class="profile-name">Add Profile</span>'
+            '</body></html>'
+        )
 
-        class FakeResponse:
-            ok = True
+        class FakeHttpResponse:
+            def __init__(self, url, text):
+                self.url = url
+                self.ok = True
+                self.text = text
 
-        class FakePage:
-            @property
-            def url(self):
-                return state["url"]
+        class FakeSession:
+            def get(self, url, **_kwargs):
+                if "membership" in url:
+                    return FakeHttpResponse(url, membership_html)
+                if "profiles/manage" in url:
+                    return FakeHttpResponse(url, profiles_html)
+                return FakeHttpResponse(url, initial_html)
 
-            def goto(self, url, **_kwargs):
-                state["url"] = url
-                return FakeResponse()
-
-            def wait_for_selector(self, *_args, **_kwargs):
-                return None
-
-            def content(self):
-                return "<html><body>" + ("x" * 150) + "</body></html>"
-
-            def inner_text(self, _sel):
-                if "membership" in state["url"]:
-                    return "Premium\nNext payment\n4 January 2027\nVISA\n•••• 2102"
-                return "Member since 4 Dec 2020"
-
-            def evaluate(self, _script):
-                if "profiles/manage" in state["url"]:
-                    return {
-                        "runtime": None,
-                        "dom": {"profiles": ["AMJ", "Sara", "Naia", "Ana", "Add Profile"]},
-                    }
-                if "membership" in state["url"]:
-                    return {
-                        "runtime": None,
-                        "dom": {"payment_brands": ["VISA"], "payment_text": "•••• 2102", "next_billing_text": "4 January 2027"},
-                    }
-                return {
-                    "runtime": {
-                        "reactContext": {
-                            "models": {
-                                "userInfo": {
-                                    "data": {
-                                        "countryOfSignup": "ES",
-                                        "memberSince": "2020-12-04",
-                                        "emailAddress": "saravarasg011@gmail.com",
-                                        "profileName": "AMJ",
-                                    }
-                                },
-                                "membership": {"data": {"localizedPlanName": "Premium"}},
-                            }
-                        }
-                    },
-                    "dom": {},
-                }
-
-        with patch.object(m.time, "sleep"):
-            collected = m._collect_netflix_account_info(FakePage(), "LIVE", captured_jsons=[])
+        collected = m._collect_netflix_account_info(FakeSession(), initial_html, "LIVE")
 
         self.assertEqual(collected["region"], "Spain")
         self.assertEqual(collected["member_since"], "4 Dec 2020")
@@ -875,6 +883,24 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(collected["next_billing"], "4 Jan 2027")
         self.assertEqual(collected["profiles"], ["AMJ", "Sara", "Naia", "Ana"])
         self.assertEqual(collected["email"], "saravarasg011@gmail.com")
+
+    def test_http_embedded_json_handles_json_parse_and_escaped_quotes(self):
+        m = self.module
+        html_sample = (
+            "<html><head><script>"
+            r"""netflix.reactContext = JSON.parse("{\"models\":{\"userInfo\":{\"data\":{\"countryOfSignup\":\"US\",\"emailAddress\":\"o'brien@example.com\",\"membershipStatus\":\"CURRENT_MEMBER\"}}}}");"""
+            r"""netflix.falcorCache = {"profiles":{"p1":{"summary":{"value":{"profileName":"O\'Brien"}}}}};"""
+            "</script></head><body>Account</body></html>"
+        )
+        runtime, extra = m._extract_embedded_runtime_json(html_sample)
+        self.assertIsInstance(runtime, dict)
+        self.assertEqual(runtime["reactContext"]["models"]["userInfo"]["data"]["countryOfSignup"], "US")
+        self.assertEqual(runtime["falcorCache"]["profiles"]["p1"]["summary"]["value"]["profileName"], "O'Brien")
+        self.assertEqual(extra, [])
+
+        # Confirm vault batch check uses concurrent worker pool
+        admin_html = self.dashboard("test-admin")
+        self.assertIn("const concurrency = Math.min(5, rows.length);", admin_html)
 
 
 if __name__ == "__main__":

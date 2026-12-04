@@ -2402,9 +2402,18 @@
 
             let live = 0;
             let death = 0;
-            try {
-                for (const [index, row] of rows.entries()) {
-                    btn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Đang kiểm tra ${index + 1}/${rows.length}...`;
+            let completed = 0;
+            const concurrency = Math.min(5, rows.length);
+            let nextIndex = 0;
+
+            const updateProgress = () => {
+                btn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> Đang kiểm tra ${completed}/${rows.length}...`;
+            };
+            updateProgress();
+
+            const worker = async () => {
+                while (nextIndex < rows.length) {
+                    const row = rows[nextIndex++];
                     row.style.opacity = '0.5';
                     try {
                         const response = await fetch(`/check_account/${row.dataset.accId}`, { method: 'POST' });
@@ -2416,8 +2425,14 @@
                         console.error('Lỗi kiểm tra tài khoản', row.dataset.accId, err);
                     } finally {
                         row.style.opacity = '';
+                        completed++;
+                        updateProgress();
                     }
                 }
+            };
+
+            try {
+                await Promise.all(Array.from({ length: concurrency }, () => worker()));
             } finally {
                 vaultCheckRunning = false;
                 btn.innerHTML = originalHTML;
