@@ -16,7 +16,7 @@ from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.exc import IntegrityError
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from werkzeug.security import generate_password_hash, check_password_hash
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
 import openpyxl
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, Error as PlaywrightError, sync_playwright
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -885,20 +885,22 @@ _MONTH_MAP = {
     "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
     "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9, "oct": 10, "october": 10,
     "nov": 11, "november": 11, "dec": 12, "december": 12,
-    # Spanish / Portuguese / French / German / Italian
-    "ene": 1, "enero": 1, "janv": 1, "janvier": 1, "januar": 1, "gen": 1, "gennaio": 1, "janeiro": 1,
-    "febrero": 2, "févr": 2, "février": 2, "februar": 2, "febbraio": 2, "fevereiro": 2,
-    "marzo": 3, "mars": 3, "märz": 3, "março": 3,
+    # Spanish / Portuguese / French / German / Italian / Indonesian / Malay / Dutch
+    "ene": 1, "enero": 1, "janv": 1, "janvier": 1, "januar": 1, "januari": 1, "gen": 1, "gennaio": 1, "janeiro": 1,
+    "febrero": 2, "févr": 2, "février": 2, "februar": 2, "februari": 2, "febbraio": 2, "fevereiro": 2,
+    "marzo": 3, "mars": 3, "märz": 3, "março": 3, "maret": 3, "mac": 3,
     "abr": 4, "abril": 4, "avr": 4, "avril": 4, "aprile": 4,
-    "mayo": 5, "mai": 5, "maggio": 5, "maio": 5,
+    "mayo": 5, "mai": 5, "mei": 5, "maggio": 5, "maio": 5,
     "junio": 6, "juin": 6, "juni": 6, "giugno": 6, "junho": 6,
     "julio": 7, "juil": 7, "juillet": 7, "juli": 7, "luglio": 7, "julho": 7,
-    "ago": 8, "agosto": 8, "août": 8,
+    "ago": 8, "agosto": 8, "agustus": 8, "août": 8, "ogos": 8,
     "septiembre": 9, "set": 9, "setembro": 9, "settembre": 9, "septembre": 9,
     "octubre": 10, "okt": 10, "oktober": 10, "ottobre": 10, "out": 10, "outubro": 10, "octobre": 10,
     "noviembre": 11, "novembre": 11, "novembro": 11,
-    "dic": 12, "diciembre": 12, "déc": 12, "décembre": 12, "dez": 12, "dezember": 12, "dezembro": 12, "dicembre": 12,
+    "dic": 12, "diciembre": 12, "déc": 12, "décembre": 12, "dez": 12, "dezember": 12, "dezembro": 12, "dicembre": 12, "desember": 12, "disember": 12,
 }
+
+_COUNTRY_NAME_TO_CODE = {name.lower(): code for code, name in _COUNTRY_NAMES.items() if code != "UK"}
 
 _CARD_BRAND_LABELS = {
     "VISA": "VISA",
@@ -1382,6 +1384,9 @@ def extract_netflix_account_info(html="", body_text="", runtime_json=None, dom_h
             region_code = m.group(1)
     if region_code:
         info["region"] = _country_code_to_name(region_code)
+        code_str = str(region_code).strip().upper()
+        if len(code_str) == 2 and code_str.isalpha():
+            info["region_code"] = code_str
 
     # Member Since
     ms_val = _extract_first_scalar(json_objs, ("memberSince", "memberSinceDate", "membershipSince", "formattedMemberSince"))
@@ -1486,7 +1491,7 @@ def merge_account_info(base, extra):
     merged = dict(base or {})
     if not isinstance(extra, dict):
         return merged
-    for key in ("status", "region", "member_since", "plan", "payment", "next_billing", "email"):
+    for key in ("status", "region", "region_code", "member_since", "plan", "payment", "next_billing", "email"):
         if not merged.get(key) and extra.get(key):
             merged[key] = extra[key]
     combined_profiles = []
@@ -1833,8 +1838,13 @@ def _extract_profile_entries_from_sources(json_objs, html_text=""):
                             item.get("profileName") or item.get("name") or "",
                             bool(item.get("isKids")),
                         )
-            if d.get("guid") and (d.get("profileName") or d.get("avatarName")):
-                val_name = d.get("profileName")
+            if d.get("guid") and (
+                d.get("__typename") == "Profile"
+                or d.get("profileName")
+                or d.get("avatarName")
+                or "isKids" in d
+            ):
+                val_name = d.get("profileName") or d.get("name")
                 if isinstance(val_name, dict):
                     val_name = val_name.get("value")
                 add_entry(d.get("guid"), val_name or "", bool(d.get("isKids")))
@@ -1843,6 +1853,18 @@ def _extract_profile_entries_from_sources(json_objs, html_text=""):
         decoded = _decode_netflix_escapes(html_text)
         for m in re.finditer(r'/settings/(?:viewed|language)/([A-Za-z0-9_\-]{12,48})', decoded):
             add_entry(m.group(1))
+        for m in re.finditer(r'Profile:\{"guid":"([A-Za-z0-9_\-]{12,48})"\}', decoded):
+            add_entry(m.group(1))
+        for m in re.finditer(
+            r'"__typename"\s*:\s*"Profile"[^\{\}]{0,300}?"guid"\s*:\s*"([A-Za-z0-9_\-]{12,48})"[^\{\}]{0,300}?"(?:profileName|name)"\s*:\s*"([^"\\]{1,50})"',
+            decoded,
+        ):
+            add_entry(m.group(1), m.group(2))
+        for m in re.finditer(
+            r'"guid"\s*:\s*"([A-Za-z0-9_\-]{12,48})"[^\{\}]{0,300}?"(?:profileName|name)"\s*:\s*"([^"\\]{1,50})"[^\{\}]{0,200}?"__typename"\s*:\s*"Profile"',
+            decoded,
+        ):
+            add_entry(m.group(1), m.group(2))
         for m in re.finditer(
             r'"guid"\s*:\s*"([A-Za-z0-9_\-]{12,48})"[^\{\}]{0,300}?"profileName"\s*:\s*"([^"\\]{1,50})"',
             decoded,
@@ -1863,7 +1885,7 @@ def _parse_viewing_date_to_datetime(raw_val):
     if isinstance(raw_val, (int, float)) and raw_val > 0:
         sec = raw_val / 1000.0 if raw_val > 10**11 else float(raw_val)
         try:
-            dt = datetime.utcfromtimestamp(sec)
+            dt = datetime.fromtimestamp(sec, timezone.utc).replace(tzinfo=None)
             if 2005 <= dt.year <= 2100:
                 return dt
         except Exception:
@@ -1921,25 +1943,57 @@ def _parse_viewing_date_to_datetime(raw_val):
     return None
 
 
+_NETFLIX_GRAPHQL_URL = "https://www.netflix.com/graphql"
+_NETFLIX_VIEWING_HISTORY_QUERY_ID = "d17f5a15-6eff-464c-8099-1a1fe5a4d82c"
+_NETFLIX_SAVE_LANGUAGE_QUERY_ID = "f56540ec-347c-406f-8685-4d79f5c25055"
+
+
 def _extract_latest_watch_from_viewing_payload(data=None, html_text=""):
-    """Trả về `(verified: bool, latest_dt: datetime | None)`. `verified=True, latest_dt=None` nghĩa là chưa từng xem."""
+    """Trả về `(verified: bool, latest_dt: datetime | None)`. `verified=True, latest_dt=None` chỉ khi xác nhận rỗng thật sự."""
     dates = []
     verified = False
 
-    if isinstance(data, dict) and isinstance(data.get("viewedItems"), list):
-        verified = True
-        for item in data["viewedItems"]:
-            if not isinstance(item, dict):
-                continue
-            dt = _parse_viewing_date_to_datetime(item.get("date"))
-            if dt is None:
-                dt = _parse_viewing_date_to_datetime(item.get("dateStr"))
-            if dt is not None:
-                dates.append(dt)
-        return True, (max(dates) if dates else None)
+    # 1. Netflix 2026 GraphQL `ViewingHistoryPaginated`
+    if isinstance(data, dict):
+        profile_node = (data.get("data") or {}).get("profile") if isinstance(data.get("data"), dict) else None
+        vh_conn = profile_node.get("viewingHistoryPaginated") if isinstance(profile_node, dict) else None
+        if isinstance(vh_conn, dict) and isinstance(vh_conn.get("edges"), list):
+            for edge in vh_conn["edges"]:
+                node = edge.get("node") if isinstance(edge, dict) else None
+                if not isinstance(node, dict):
+                    continue
+                dt = _parse_viewing_date_to_datetime(node.get("lastWatchedTimeMs"))
+                if dt is not None:
+                    dates.append(dt)
+            return True, (max(dates) if dates else None)
+
+        # 2. Legacy Shakti `viewedItems`
+        if isinstance(data.get("viewedItems"), list):
+            for item in data["viewedItems"]:
+                if not isinstance(item, dict):
+                    continue
+                dt = _parse_viewing_date_to_datetime(item.get("date"))
+                if dt is None:
+                    dt = _parse_viewing_date_to_datetime(item.get("dateStr"))
+                if dt is not None:
+                    dates.append(dt)
+            return True, (max(dates) if dates else None)
 
     if isinstance(html_text, str) and html_text:
         decoded = _decode_netflix_escapes(html_text)
+        # Apollo SSR cache on `/settings/viewed/<GUID>` embeds `lastWatchedTimeMs`
+        for dm in re.finditer(r'"lastWatchedTimeMs"\s*:\s*(\d{10,13})', decoded):
+            dt = _parse_viewing_date_to_datetime(int(dm.group(1)))
+            if dt is not None:
+                verified = True
+                dates.append(dt)
+        if dates:
+            return True, max(dates)
+
+        # Explicit empty edges inside Apollo SSR cache
+        if re.search(r'"viewingHistoryPaginated(?:\([^\)]*\))?"\s*:\s*\{[^\{\}]{0,200}"edges"\s*:\s*\[\s*\]', decoded):
+            return True, None
+
         vi_match = re.search(r'"viewedItems"\s*:\s*\[', decoded)
         if vi_match:
             verified = True
@@ -1961,12 +2015,13 @@ def _extract_latest_watch_from_viewing_payload(data=None, html_text=""):
                 verified = True
                 dates.append(dt)
 
+        # Chỉ xác nhận chưa xem khi trang thực sự có thông báo không có lịch sử xem (tránh hiểu nhầm khung SPA rỗng)
         low_html = html_text.lower()
         if not dates and any(
             marker in low_html
             for marker in (
-                "viewingactivity", "viewing activity", "hoạt động xem",
-                "retable", "no viewing activity", "haven't watched anything",
+                "no viewing activity", "haven't watched anything",
+                "belum ada riwayat", "không có hoạt động xem", "chưa xem nội dung nào",
             )
         ):
             verified = True
@@ -1975,10 +2030,58 @@ def _extract_latest_watch_from_viewing_payload(data=None, html_text=""):
 
 
 def _fetch_profile_latest_watch(session, guid="", build_id=""):
-    """Lấy ngày xem phim gần nhất của 1 hồ sơ qua Shakti JSON hoặc `/settings/viewed/<guid>`."""
+    """Lấy ngày xem phim gần nhất của 1 hồ sơ qua Netflix GraphQL `ViewingHistoryPaginated`, `/settings/viewed/<guid>` và Shakti."""
     if session is None:
         return False, None
 
+    # 1. Netflix 2026 GraphQL API (nhanh, trả về `lastWatchedTimeMs` chuẩn mili-giây)
+    if guid:
+        try:
+            resp = session.post(
+                _NETFLIX_GRAPHQL_URL,
+                json={
+                    "operationName": "ViewingHistoryPaginated",
+                    "variables": {"profileGuid": guid, "first": 6},
+                    "extensions": {
+                        "persistedQuery": {
+                            "id": _NETFLIX_VIEWING_HISTORY_QUERY_ID,
+                            "version": 102,
+                        }
+                    },
+                },
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "*/*",
+                    "Origin": "https://www.netflix.com",
+                    "Referer": f"https://www.netflix.com/settings/viewed/{guid}",
+                    "x-netflix.context.operation-name": "ViewingHistoryPaginated",
+                },
+                allow_redirects=True,
+                timeout=8,
+            )
+            if resp and resp.ok and "login" not in (resp.url or "").lower():
+                try:
+                    payload = resp.json()
+                except Exception:
+                    payload = None
+                verified, latest_dt = _extract_latest_watch_from_viewing_payload(data=payload)
+                if verified:
+                    return True, latest_dt
+        except Exception:
+            pass
+
+    # 2. Fallback: SSR HTML `/settings/viewed/<guid>` (nhúng sẵn `lastWatchedTimeMs` trong Apollo cache)
+    target_url = f"https://www.netflix.com/settings/viewed/{guid}" if guid else "https://www.netflix.com/viewingactivity"
+    try:
+        resp = session.get(target_url, allow_redirects=True, timeout=8)
+        if resp and resp.ok and "login" not in (resp.url or "").lower():
+            verified, latest_dt = _extract_latest_watch_from_viewing_payload(html_text=resp.text)
+            if verified:
+                return True, latest_dt
+    except Exception:
+        pass
+
+    # 3. Fallback: Legacy Shakti JSON
     if build_id:
         try:
             params = {"pg": "0", "pgSize": "5"}
@@ -2000,16 +2103,6 @@ def _fetch_profile_latest_watch(session, guid="", build_id=""):
                     return True, latest_dt
         except Exception:
             pass
-
-    target_url = f"https://www.netflix.com/settings/viewed/{guid}" if guid else "https://www.netflix.com/viewingactivity"
-    try:
-        resp = session.get(target_url, allow_redirects=True, timeout=8)
-        if resp and resp.ok and "login" not in (resp.url or "").lower():
-            verified, latest_dt = _extract_latest_watch_from_viewing_payload(html_text=resp.text)
-            if verified:
-                return True, latest_dt
-    except Exception:
-        pass
 
     return False, None
 
@@ -2157,9 +2250,9 @@ def _collect_netflix_account_info(session, initial_html, status_code, initial_sn
     if not all(info.get(k) for k in ("plan", "payment", "next_billing", "member_since")):
         fetch_and_merge("https://www.netflix.com/account/membership")
 
-    if len(info.get("profiles") or []) <= 1 or not profile_entries:
+    if len(info.get("profiles") or []) <= 1 or len(profile_entries) <= 1:
         fetch_and_merge("https://www.netflix.com/profiles/manage")
-    if len(info.get("profiles") or []) <= 1 or not profile_entries:
+    if len(info.get("profiles") or []) <= 1 or len(profile_entries) <= 1:
         fetch_and_merge("https://www.netflix.com/account/profiles")
 
     if not info.get("email"):
@@ -3376,8 +3469,10 @@ def _switch_profile_language_playwright(cookie_text, profile_guid="", profile_na
                 pass
 
 
-def switch_netflix_profile_to_vietnamese(cookie_text, profile_guid="", profile_name="", auth_url="", build_id=""):
-    """Đổi ngôn ngữ hiển thị của hồ sơ mục tiêu sang Tiếng Việt (ưu tiên HTTP nhanh, fallback Playwright)."""
+def switch_netflix_profile_to_vietnamese(
+    cookie_text, profile_guid="", profile_name="", auth_url="", build_id="", region_code=""
+):
+    """Đổi ngôn ngữ hiển thị của hồ sơ mục tiêu sang Tiếng Việt qua Netflix GraphQL (ưu tiên HTTP nhanh, fallback Playwright)."""
     cookies = convert_cookies_for_http(parse_cookie_blob(cookie_text))
     if not cookies:
         return False, "Cookie rỗng hoặc sai định dạng."
@@ -3386,6 +3481,9 @@ def switch_netflix_profile_to_vietnamese(cookie_text, profile_guid="", profile_n
     name = (profile_name or "").strip()
     token_auth = (auth_url or "").strip()
     shakti_build = (build_id or "").strip()
+    country = (region_code or "").strip().upper()
+    if len(country) != 2 or not country.isalpha():
+        country = ""
 
     try:
         session = requests.Session()
@@ -3394,7 +3492,7 @@ def switch_netflix_profile_to_vietnamese(cookie_text, profile_guid="", profile_n
             for c in cookies:
                 session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
 
-            if not token_auth or not guid:
+            if not guid or not country:
                 for page_url in ("https://www.netflix.com/profiles/manage", "https://www.netflix.com/account/profiles"):
                     try:
                         resp = session.get(page_url, allow_redirects=True, timeout=10)
@@ -3407,6 +3505,10 @@ def switch_netflix_profile_to_vietnamese(cookie_text, profile_guid="", profile_n
                             shakti_build = b_id
                         if a_url and not token_auth:
                             token_auth = a_url
+                        if not country:
+                            rc = _extract_first_scalar(sub_jsons, ("countryOfSignup", "signupCountry", "currentCountry", "geoCountry"))
+                            if isinstance(rc, str) and len(rc.strip()) == 2 and rc.strip().isalpha():
+                                country = rc.strip().upper()
                         if not guid:
                             entries = _extract_profile_entries_from_sources(sub_jsons, sub_html)
                             if entries:
@@ -3422,21 +3524,89 @@ def switch_netflix_profile_to_vietnamese(cookie_text, profile_guid="", profile_n
                                 guid = matched.get("guid") or ""
                                 if not name:
                                     name = matched.get("name") or ""
-                        if token_auth and guid:
+                        if guid and country:
                             break
                     except Exception:
                         continue
 
             label = name or guid or "mặc định"
 
-            # 1. Thử đổi ngôn ngữ nhanh qua HTTP form `/settings/language/<guid>`
+            # 1. Netflix 2026 GraphQL `LanguageSettingsTemplateSaveLanguages`
+            if guid:
+                lang_candidates = []
+                if country:
+                    lang_candidates.append(f"vi-{country}")
+                for cand in ("vi", "vi-VN"):
+                    if cand not in lang_candidates:
+                        lang_candidates.append(cand)
+
+                def _try_save_graphql(primary_lang):
+                    try:
+                        resp = session.post(
+                            _NETFLIX_GRAPHQL_URL,
+                            json={
+                                "operationName": "LanguageSettingsTemplateSaveLanguages",
+                                "variables": {
+                                    "primaryLanguage": primary_lang,
+                                    "profileGuid": guid,
+                                    "secondaryLanguages": ["vi", "en"],
+                                },
+                                "extensions": {
+                                    "persistedQuery": {
+                                        "id": _NETFLIX_SAVE_LANGUAGE_QUERY_ID,
+                                        "version": 102,
+                                    }
+                                },
+                            },
+                            headers={
+                                "Content-Type": "application/json",
+                                "Accept": "*/*",
+                                "Origin": "https://www.netflix.com",
+                                "Referer": f"https://www.netflix.com/settings/language/{guid}",
+                                "x-netflix.context.operation-name": "LanguageSettingsTemplateSaveLanguages",
+                            },
+                            allow_redirects=True,
+                            timeout=10,
+                        )
+                        if resp and resp.ok and "login" not in (resp.url or "").lower():
+                            try:
+                                jdata = resp.json()
+                            except Exception:
+                                jdata = None
+                            if isinstance(jdata, dict) and jdata.get("data") and not jdata.get("errors"):
+                                return True
+                    except Exception:
+                        pass
+                    return False
+
+                for primary_lang in lang_candidates:
+                    if _try_save_graphql(primary_lang):
+                        return True, f"Đã đổi hồ sơ '{label}' sang Tiếng Việt."
+
+                # Nếu mã vùng chưa khớp, đọc trực tiếp mã `vi-XX` từ trang `/settings/language/<guid>` rồi gọi lại GraphQL
+                try:
+                    lang_page = session.get(
+                        f"https://www.netflix.com/settings/language/{guid}",
+                        allow_redirects=True,
+                        timeout=8,
+                    )
+                    if lang_page and lang_page.ok and "login" not in (lang_page.url or "").lower():
+                        decoded_lp = _decode_netflix_escapes(lang_page.text)
+                        for m in re.finditer(r'"(vi-[A-Z]{2})"', decoded_lp):
+                            exact_code = m.group(1)
+                            if exact_code not in lang_candidates and _try_save_graphql(exact_code):
+                                return True, f"Đã đổi hồ sơ '{label}' sang Tiếng Việt."
+                except Exception:
+                    pass
+
+            # 2. Fallback HTTP form `/settings/language/<guid>` (legacy)
             if guid and token_auth:
                 try:
                     resp = session.post(
                         f"https://www.netflix.com/settings/language/{guid}",
                         data={
                             "authURL": token_auth,
-                            "language": "vi",
+                            "language": f"vi-{country}" if country else "vi",
                             "displayLanguage": "vi",
                             "action": "save",
                         },
@@ -3458,35 +3628,6 @@ def switch_netflix_profile_to_vietnamese(cookie_text, profile_guid="", profile_n
                             or 'value="vi" checked' in low_body
                             or "tiếng việt" in low_body
                         ):
-                            return True, f"Đã đổi hồ sơ '{label}' sang Tiếng Việt."
-                except Exception:
-                    pass
-
-            # 2. Thử đổi ngôn ngữ qua Shakti API `/api/shakti/<build>/profiles/manage`
-            if guid and token_auth and shakti_build:
-                try:
-                    payload = {
-                        "authURL": token_auth,
-                        "guid": guid,
-                        "language": "vi",
-                    }
-                    if name:
-                        payload["name"] = name
-                    resp = session.post(
-                        f"https://www.netflix.com/api/shakti/{shakti_build}/profiles/manage",
-                        json=payload,
-                        headers={
-                            "Referer": "https://www.netflix.com/profiles/manage",
-                            "Origin": "https://www.netflix.com",
-                        },
-                        timeout=10,
-                    )
-                    if resp and resp.ok and "login" not in (resp.url or "").lower():
-                        try:
-                            jdata = resp.json()
-                        except Exception:
-                            jdata = {}
-                        if isinstance(jdata, dict) and not jdata.get("errorCode") and not jdata.get("errors"):
                             return True, f"Đã đổi hồ sơ '{label}' sang Tiếng Việt."
                 except Exception:
                     pass
@@ -3517,12 +3658,17 @@ def _apply_profile_language_for_allocation(acc, account_info=None, auth_url="", 
     if not target or not (target.get("guid") or target.get("name")):
         return None
 
+    region_code = (info.get("region_code") or "").strip().upper()
+    if not region_code and info.get("region"):
+        region_code = _COUNTRY_NAME_TO_CODE.get(str(info["region"]).strip().lower(), "")
+
     switched, lang_msg = switch_netflix_profile_to_vietnamese(
         acc.cookies,
         profile_guid=target.get("guid") or "",
         profile_name=target.get("name") or "",
         auth_url=auth_url,
         build_id=build_id,
+        region_code=region_code,
     )
     selected = {
         "guid": target.get("guid") or "",

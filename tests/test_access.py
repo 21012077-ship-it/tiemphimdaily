@@ -944,7 +944,7 @@ class AccessTests(unittest.TestCase):
         m = self.module
         from datetime import datetime as dt
 
-        # 1. Per-profile viewing activity collection selects quietest non-kids profile
+        # 1. Per-profile viewing activity collection via Netflix 2026 GraphQL ViewingHistoryPaginated
         class FakeViewingResp:
             def __init__(self, url, payload):
                 self.url = url
@@ -959,15 +959,28 @@ class AccessTests(unittest.TestCase):
         ts_jan = int(dt(2026, 1, 10, 12, 0).timestamp() * 1000)
 
         class FakeViewingSession:
-            def get(self, url, params=None, **_kwargs):
-                guid = (params or {}).get("guid", "")
+            def post(self, url, json=None, **_kwargs):
+                guid = ((json or {}).get("variables") or {}).get("profileGuid", "")
                 if guid == "GUID_ACTIVE_000001":
-                    return FakeViewingResp(url, {"viewedItems": [{"date": ts_feb, "title": "Movie A"}]})
+                    return FakeViewingResp(url, {
+                        "data": {"profile": {"guid": guid, "viewingHistoryPaginated": {
+                            "edges": [{"node": {"lastWatchedTimeMs": ts_feb}}]
+                        }}}
+                    })
                 if guid == "GUID_QUIET_0000002":
-                    return FakeViewingResp(url, {"viewedItems": [{"date": ts_jan, "title": "Movie B"}]})
+                    return FakeViewingResp(url, {
+                        "data": {"profile": {"guid": guid, "viewingHistoryPaginated": {
+                            "edges": [{"node": {"lastWatchedTimeMs": ts_jan}}]
+                        }}}
+                    })
                 if guid == "GUID_KIDS_00000003":
-                    return FakeViewingResp(url, {"viewedItems": []})
-                return FakeViewingResp(url, {"viewedItems": []})
+                    return FakeViewingResp(url, {
+                        "data": {"profile": {"guid": guid, "viewingHistoryPaginated": {"edges": []}}}
+                    })
+                return FakeViewingResp(url, {"data": {"profile": {"viewingHistoryPaginated": {"edges": []}}}})
+
+            def get(self, url, **_kwargs):
+                return FakeViewingResp(url, {})
 
         viewing = m._collect_viewing_activity_http(
             FakeViewingSession(),
@@ -976,7 +989,7 @@ class AccessTests(unittest.TestCase):
                 {"guid": "GUID_QUIET_0000002", "name": "Minh", "is_kids": False},
                 {"guid": "GUID_KIDS_00000003", "name": "Kids", "is_kids": True},
             ],
-            build_id="v12345678",
+            build_id="",
         )
         self.assertEqual(viewing["last_watched"], "03/02/2026")
         self.assertEqual(viewing["last_watched_iso"], "2026-02-03")
@@ -984,26 +997,55 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(viewing["target_profile"]["name"], "Minh")
         self.assertEqual(viewing["target_profile"]["last_watched"], "10/01/2026")
 
-        # 2. HTTP language switcher uses /settings/language/<guid> without Playwright
+        # Real Netflix timestamp from ViewingHistoryPaginated (1796311858255 -> 03/12/2026) & Indonesian date formatting
+        v_ok, v_dt = m._extract_latest_watch_from_viewing_payload(data={
+            "data": {"profile": {"viewingHistoryPaginated": {"edges": [{"node": {"lastWatchedTimeMs": 1796311858255}}]}}}
+        })
+        self.assertTrue(v_ok)
+        self.assertEqual(v_dt.strftime("%d/%m/%Y"), "03/12/2026")
+        self.assertEqual(m._format_netflix_date("2 Januari 2027"), "2 Jan 2027")
+
+        # Empty SPA HTML shell mentioning viewingactivity must NOT be falsely classified as "Chưa xem"
+        spa_ok, spa_dt = m._extract_latest_watch_from_viewing_payload(
+            html_text="<html><script>window.routes=['/viewingactivity'];</script><body></body></html>"
+        )
+        self.assertFalse(spa_ok)
+        self.assertIsNone(spa_dt)
+
+        # Apollo GraphQL Profile objects with `name` + `guid` are extracted properly
+        apollo_entries = m._extract_profile_entries_from_sources([], (
+            '<script>{"Profile:{\\"guid\\":\\"XKSAJQB3RJCGNPPXPDL7SO6WBQ\\"}":'
+            '{"__typename":"Profile","guid":"XKSAJQB3RJCGNPPXPDL7SO6WBQ","name":"Christie"}}</script>'
+        ))
+        self.assertEqual(apollo_entries[0]["guid"], "XKSAJQB3RJCGNPPXPDL7SO6WBQ")
+        self.assertEqual(apollo_entries[0]["name"], "Christie")
+
+        # 2. HTTP language switcher uses Netflix 2026 GraphQL LanguageSettingsTemplateSaveLanguages with vi-<REGION>
         class FakeLangResp:
-            url = "https://www.netflix.com/YourAccount"
+            url = "https://www.netflix.com/graphql"
             ok = True
-            text = "<html><body>Tiếng Việt</body></html>"
+            text = '{"data":{"setProfileLanguages":{"ok":true}}}'
+
+            def json(self):
+                return {"data": {"setProfileLanguages": {"ok": True}}}
 
         with patch.object(m.requests, "Session") as sess_cls, patch.object(m, "sync_playwright") as pw:
             sess_cls.return_value.post.return_value = FakeLangResp()
             ok, msg = m.switch_netflix_profile_to_vietnamese(
                 "NetflixId=abc; SecureNetflixId=def",
-                profile_guid="GUID_QUIET_0000002",
-                profile_name="Minh",
-                auth_url="AUTH_TOKEN_XYZ_123",
-                build_id="v12345678",
+                profile_guid="XKSAJQB3RJCGNPPXPDL7SO6WBQ",
+                profile_name="Christie",
+                region_code="PH",
             )
             self.assertTrue(ok)
             self.assertIn("Tiếng Việt", msg)
             post_args = sess_cls.return_value.post.call_args
-            self.assertIn("/settings/language/GUID_QUIET_0000002", post_args.args[0])
-            self.assertEqual(post_args.kwargs["data"]["language"], "vi")
+            self.assertEqual(post_args.args[0], "https://www.netflix.com/graphql")
+            sent_json = post_args.kwargs["json"]
+            self.assertEqual(sent_json["operationName"], "LanguageSettingsTemplateSaveLanguages")
+            self.assertEqual(sent_json["variables"]["primaryLanguage"], "vi-PH")
+            self.assertEqual(sent_json["variables"]["profileGuid"], "XKSAJQB3RJCGNPPXPDL7SO6WBQ")
+            self.assertEqual(sent_json["extensions"]["persistedQuery"]["id"], "f56540ec-347c-406f-8685-4d79f5c25055")
             pw.assert_not_called()
 
         # 3. /fetch_account picks account watched on 3-2-2026 over account watched on 4-12-2026
