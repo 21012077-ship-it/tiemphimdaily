@@ -898,9 +898,12 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(runtime["falcorCache"]["profiles"]["p1"]["summary"]["value"]["profileName"], "O'Brien")
         self.assertEqual(extra, [])
 
-        # Confirm vault batch check uses concurrent worker pool
+        # Confirm vault batch check uses concurrent worker pool and includes Death recheck button
         admin_html = self.dashboard("test-admin")
         self.assertIn("const concurrency = Math.min(5, rows.length);", admin_html)
+        self.assertIn('id="btn-batch-check-death"', admin_html)
+        self.assertIn("batchCheckDeathAccounts()", admin_html)
+        self.assertIn("row.dataset.result === 'DEATH'", admin_html)
 
 
 if __name__ == "__main__":
