@@ -905,6 +905,41 @@ class AccessTests(unittest.TestCase):
         self.assertIn("batchCheckDeathAccounts()", admin_html)
         self.assertIn("row.dataset.result === 'DEATH'", admin_html)
 
+    def test_vault_plan_cards_show_alive_and_death_breakdown(self):
+        m = self.module
+        emails = [
+            "p-alive@example.invalid", "p-dead@example.invalid",
+            "s-alive@example.invalid", "s-exp@example.invalid",
+            "a-alive@example.invalid", "a-dead@example.invalid",
+        ]
+        with self.web.app_context():
+            rows = [
+                m.AccountVault(email=emails[0], plan="Premium", status="Đã Live", subscription_check="LIVE"),
+                m.AccountVault(email=emails[1], plan="Premium", status="Dead", subscription_check="DEAD"),
+                m.AccountVault(email=emails[2], plan="Standard", status="Chưa Check"),
+                m.AccountVault(email=emails[3], plan="Standard", status="Hết hạn", subscription_check="EXPIRED"),
+                m.AccountVault(email=emails[4], plan="Standard with Ads", status="Đã Cấp", subscription_check="LIVE"),
+                m.AccountVault(email=emails[5], plan="Standard with Ads", status="Dead", subscription_check="DEAD"),
+            ]
+            m.db.session.add_all(rows)
+            m.db.session.commit()
+
+        try:
+            html = self.dashboard("test-admin")
+            self.assertIn('id="vault-premium-count" class="text-2xl font-black text-purple-700">2<', html)
+            self.assertIn('id="vault-premium-alive">1<', html)
+            self.assertIn('id="vault-premium-death">1<', html)
+            self.assertIn('id="vault-standard-count" class="text-2xl font-black text-blue-700">2<', html)
+            self.assertIn('id="vault-standard-alive">1<', html)
+            self.assertIn('id="vault-standard-death">1<', html)
+            self.assertIn('id="vault-standard-ads-count" class="text-2xl font-black text-amber-700">2<', html)
+            self.assertIn('id="vault-standard-ads-alive">1<', html)
+            self.assertIn('id="vault-standard-ads-death">1<', html)
+        finally:
+            with self.web.app_context():
+                m.AccountVault.query.filter(m.AccountVault.email.in_(emails)).delete()
+                m.db.session.commit()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2135,22 +2135,33 @@ def index():
 
     vault_accounts = AccountVault.query.order_by(AccountVault.id.desc()).all() if current_user.role == 'admin' else []
     
-    vault_stats = {'assigned': 0, 'unassigned': 0, 'premium': 0, 'standard': 0, 'standard_ads': 0, 'live': 0, 'death': 0}
+    vault_stats = {
+        'assigned': 0, 'unassigned': 0,
+        'premium': 0, 'premium_alive': 0, 'premium_death': 0,
+        'standard': 0, 'standard_alive': 0, 'standard_death': 0,
+        'standard_ads': 0, 'standard_ads_alive': 0, 'standard_ads_death': 0,
+        'live': 0, 'death': 0,
+    }
     for acc in vault_accounts:
-        if acc.is_unusable:
+        is_death = acc.is_unusable
+        if is_death:
             vault_stats['death'] += 1
         else:
             vault_stats['assigned' if acc.is_allocated else 'unassigned'] += 1
         if acc.last_subscription_result == 'LIVE':
             vault_stats['live'] += 1
         plan = (acc.plan or '').strip().lower()
+        plan_key = None
         if 'premium' in plan:
-            vault_stats['premium'] += 1
+            plan_key = 'premium'
         elif 'standard' in plan:
             if 'ads' in plan and 'no ads' not in plan and 'without ads' not in plan:
-                vault_stats['standard_ads'] += 1
+                plan_key = 'standard_ads'
             else:
-                vault_stats['standard'] += 1
+                plan_key = 'standard'
+        if plan_key:
+            vault_stats[plan_key] += 1
+            vault_stats[f'{plan_key}_death' if is_death else f'{plan_key}_alive'] += 1
 
     my_fetched_accounts = AccountVault.query.filter_by(assigned_to_user_id=current_user.id).order_by(AccountVault.assigned_at.desc()).all() if current_user.role != 'admin' else []
     users = User.query.order_by(User.created_at.desc()).all() if current_user.role == 'admin' else []

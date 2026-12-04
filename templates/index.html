@@ -945,15 +945,27 @@
                     </div>
                     <div class="bg-purple-50 border border-purple-200 rounded-xl p-4 shadow-sm text-center">
                         <div class="text-xs text-purple-600 font-bold uppercase tracking-wider mb-1">Premium</div>
-                        <div class="text-2xl font-black text-purple-700">{{ vault_stats.premium if vault_stats else 0 }}</div>
+                        <div id="vault-premium-count" class="text-2xl font-black text-purple-700">{{ vault_stats.premium if vault_stats else 0 }}</div>
+                        <div class="mt-1.5 flex items-center justify-center gap-1.5 text-[11px] font-bold flex-wrap">
+                            <span class="px-1.5 py-0.5 rounded bg-green-100 text-green-700">Sống: <span id="vault-premium-alive">{{ vault_stats.premium_alive if vault_stats else 0 }}</span></span>
+                            <span class="px-1.5 py-0.5 rounded bg-red-100 text-red-700">Death: <span id="vault-premium-death">{{ vault_stats.premium_death if vault_stats else 0 }}</span></span>
+                        </div>
                     </div>
                     <div class="bg-blue-50 border border-blue-200 rounded-xl p-4 shadow-sm text-center">
                         <div class="text-xs text-blue-600 font-bold uppercase tracking-wider mb-1">Standard</div>
-                        <div class="text-2xl font-black text-blue-700">{{ vault_stats.standard if vault_stats else 0 }}</div>
+                        <div id="vault-standard-count" class="text-2xl font-black text-blue-700">{{ vault_stats.standard if vault_stats else 0 }}</div>
+                        <div class="mt-1.5 flex items-center justify-center gap-1.5 text-[11px] font-bold flex-wrap">
+                            <span class="px-1.5 py-0.5 rounded bg-green-100 text-green-700">Sống: <span id="vault-standard-alive">{{ vault_stats.standard_alive if vault_stats else 0 }}</span></span>
+                            <span class="px-1.5 py-0.5 rounded bg-red-100 text-red-700">Death: <span id="vault-standard-death">{{ vault_stats.standard_death if vault_stats else 0 }}</span></span>
+                        </div>
                     </div>
                     <div class="bg-amber-50 border border-amber-200 rounded-xl p-4 shadow-sm text-center">
                         <div class="text-xs text-amber-600 font-bold uppercase tracking-wider mb-1">Standard Ads</div>
-                        <div class="text-2xl font-black text-amber-700">{{ vault_stats.standard_ads if vault_stats else 0 }}</div>
+                        <div id="vault-standard-ads-count" class="text-2xl font-black text-amber-700">{{ vault_stats.standard_ads if vault_stats else 0 }}</div>
+                        <div class="mt-1.5 flex items-center justify-center gap-1.5 text-[11px] font-bold flex-wrap">
+                            <span class="px-1.5 py-0.5 rounded bg-green-100 text-green-700">Sống: <span id="vault-standard-ads-alive">{{ vault_stats.standard_ads_alive if vault_stats else 0 }}</span></span>
+                            <span class="px-1.5 py-0.5 rounded bg-red-100 text-red-700">Death: <span id="vault-standard-ads-death">{{ vault_stats.standard_ads_death if vault_stats else 0 }}</span></span>
+                        </div>
                     </div>
                 </div>
 
@@ -1033,13 +1045,14 @@
                                 {% for acc in vault_accounts %}
                                 {% set info = acc.parsed_account_info %}
                                 {% set info_text = acc.account_info_text %}
-                                <tr id="vault-account-{{ acc.id }}" class="hover:bg-gray-50 bg-white vault-row" data-acc-id="{{ acc.id }}" data-allocated="{{ acc.is_allocated|tojson }}" data-result="{{ 'DEATH' if acc.is_unusable else acc.last_subscription_result or '' }}" data-info-text="{{ info_text }}">
+                                {% set plan_lower = (acc.plan or '')|lower %}
+                                {% set plan_group = 'premium' if 'premium' in plan_lower else ('standard_ads' if ('standard' in plan_lower and 'ads' in plan_lower and 'no ads' not in plan_lower and 'without ads' not in plan_lower) else ('standard' if 'standard' in plan_lower else 'other')) %}
+                                <tr id="vault-account-{{ acc.id }}" class="hover:bg-gray-50 bg-white vault-row" data-acc-id="{{ acc.id }}" data-allocated="{{ acc.is_allocated|tojson }}" data-result="{{ 'DEATH' if acc.is_unusable else acc.last_subscription_result or '' }}" data-plan-group="{{ plan_group }}" data-info-text="{{ info_text }}">
                                     <td class="p-4 pl-6">
                                         <div class="font-bold text-gray-900 text-sm">{{ acc.email }}</div>
                                         <div class="text-xs text-red-500 font-mono mt-1">{{ acc.password }}</div>
                                     </td>
                                     <td class="p-4 text-center">
-                                        {% set plan_lower = (acc.plan or '')|lower %}
                                         <span id="vault-plan-{{ acc.id }}" class="px-2.5 py-1 rounded-md text-xs font-bold border whitespace-nowrap {{ 'bg-purple-100 text-purple-700 border-purple-200' if 'premium' in plan_lower else 'bg-amber-100 text-amber-700 border-amber-200' if ('ads' in plan_lower and 'no ads' not in plan_lower and 'without ads' not in plan_lower) else 'bg-blue-50 text-blue-700 border-blue-200' if 'standard' in plan_lower else 'bg-gray-100 text-gray-600 border-gray-200' }}">{{ acc.plan or '—' }}</span>
                                     </td>
                                     <td class="p-4">
@@ -2074,6 +2087,18 @@
             document.getElementById('modalEditAcc').classList.remove('hidden');
         }
 
+        function getVaultPlanGroup(planText) {
+            const lowerPlan = (planText || '').trim().toLowerCase();
+            if (lowerPlan.includes('premium')) return 'premium';
+            if (lowerPlan.includes('standard')) {
+                if (lowerPlan.includes('ads') && !lowerPlan.includes('no ads') && !lowerPlan.includes('without ads')) {
+                    return 'standard_ads';
+                }
+                return 'standard';
+            }
+            return 'other';
+        }
+
         function filterVaultAccounts() {
             const filter = document.getElementById('vault-filter');
             if (!filter) return;
@@ -2083,11 +2108,23 @@
             let death = 0;
             let assigned = 0;
             let visible = 0;
+            const planStats = {
+                premium: { total: 0, alive: 0, death: 0 },
+                standard: { total: 0, alive: 0, death: 0 },
+                standard_ads: { total: 0, alive: 0, death: 0 },
+            };
             rows.forEach(row => {
-                const { result, allocated } = row.dataset;
+                const { result, allocated, planGroup } = row.dataset;
+                const isDeath = result === 'DEATH';
                 if (result === 'LIVE') live++;
-                if (result === 'DEATH') death++;
+                if (isDeath) death++;
                 else if (allocated === 'true') assigned++;
+
+                if (planGroup && planStats[planGroup]) {
+                    planStats[planGroup].total++;
+                    if (isDeath) planStats[planGroup].death++;
+                    else planStats[planGroup].alive++;
+                }
 
                 const unverified = !result || result === 'UNKNOWN';
                 row.hidden = !(filter.value === 'all' || filter.value === result ||
@@ -2096,6 +2133,19 @@
             });
             document.getElementById('vault-assigned-count').textContent = assigned;
             document.getElementById('vault-unassigned-count').textContent = rows.length - death - assigned;
+            const setText = (id, val) => {
+                const el = document.getElementById(id);
+                if (el) el.textContent = val;
+            };
+            setText('vault-premium-count', planStats.premium.total);
+            setText('vault-premium-alive', planStats.premium.alive);
+            setText('vault-premium-death', planStats.premium.death);
+            setText('vault-standard-count', planStats.standard.total);
+            setText('vault-standard-alive', planStats.standard.alive);
+            setText('vault-standard-death', planStats.standard.death);
+            setText('vault-standard-ads-count', planStats.standard_ads.total);
+            setText('vault-standard-ads-alive', planStats.standard_ads.alive);
+            setText('vault-standard-ads-death', planStats.standard_ads.death);
             document.getElementById('vault-live-option').textContent = `Hoạt động (${live})`;
             document.getElementById('vault-death-option').textContent = `Death (${death})`;
             const deathBtnCount = document.getElementById('vault-death-btn-count');
@@ -2129,6 +2179,7 @@
                 subscription.classList.toggle('text-green-700', live);
 
                 if (account.plan) {
+                    row.dataset.planGroup = getVaultPlanGroup(account.plan);
                     const planBadge = document.getElementById('vault-plan-' + account.id);
                     if (planBadge) {
                         const lowerPlan = account.plan.toLowerCase();
