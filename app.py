@@ -147,6 +147,10 @@ class AccountVault(db.Model):
             return {}
 
     @property
+    def has_vietnamese_profile(self):
+        return bool(self.parsed_account_info.get('has_vietnamese_profile'))
+
+    @property
     def has_viewing_history(self):
         return self.last_watched_at is not None or bool(self.parsed_account_info.get('never_watched'))
 
@@ -162,11 +166,13 @@ class AccountVault(db.Model):
     @property
     def viewing_priority_key(self):
         info = self.parsed_account_info
-        if info.get('never_watched'):
+        if info.get('has_vietnamese_profile'):
             return (0, datetime.min, self.id or 0)
+        if info.get('never_watched'):
+            return (1, datetime.min, self.id or 0)
         if self.last_watched_at is not None:
-            return (1, self.last_watched_at, self.id or 0)
-        return (2, datetime.max, self.id or 0)
+            return (2, self.last_watched_at, self.id or 0)
+        return (3, datetime.max, self.id or 0)
 
     @property
     def account_info_text(self):
@@ -186,7 +192,11 @@ class AccountVault(db.Model):
             cleaned['plan'] = self.plan
         elif self.plan and not cleaned.get('plan'):
             cleaned['plan'] = self.plan
-        if cleaned.get('never_watched'):
+        if cleaned.get('never_watched') or (
+            cleaned.get('has_vietnamese_profile')
+            and not cleaned.get('last_watched_ts')
+            and not cleaned.get('last_watched_iso')
+        ):
             self.last_watched_at = None
         else:
             ts = cleaned.get('last_watched_ts')
@@ -650,6 +660,7 @@ def format_vault_check(acc):
         "subscription_result": acc.last_subscription_result,
         "subscription_label": acc.subscription_label,
         "last_watched_label": acc.last_watched_label,
+        "has_vietnamese_profile": acc.has_vietnamese_profile,
         "target_profile": info.get("target_profile") if isinstance(info, dict) else None,
         "account_info": info,
         "account_info_text": acc.account_info_text,
@@ -1530,7 +1541,9 @@ def format_account_info_text(info, fallback_email=""):
     target_profile = info.get("target_profile")
     if isinstance(target_profile, dict) and target_profile.get("name"):
         tp_label = target_profile["name"]
-        if target_profile.get("last_watched"):
+        if target_profile.get("already_vietnamese"):
+            tp_label += " (Sẵn Tiếng Việt)"
+        elif target_profile.get("last_watched"):
             tp_label += f" ({target_profile['last_watched']})"
         lines.append(f"Target Profile: {tp_label}")
     return "\n".join(lines)
@@ -1795,29 +1808,106 @@ def _extract_shakti_meta(json_objs, html_text=""):
     return build_id, auth_url
 
 
+_VIETNAMESE_CODE_RE = re.compile(r'^vi(?:[-_][a-z]{2,4})?$', re.IGNORECASE)
+_LANG_CODE_RE = re.compile(r'^[a-z]{2,3}(?:[-_][a-z]{2,4})?$', re.IGNORECASE)
+_NON_LANG_VALUES = frozenset({"on", "off", "true", "false", "yes", "save", "submit", "cancel", "null", "none"})
+_PROFILE_LANG_KEYS = ("primaryLanguage", "displayLanguage", "language", "preferredLanguage")
+_SELECTED_LANG_KEYS = (
+    "primaryLanguage", "displayLanguage", "selectedDisplayLanguage",
+    "primaryDisplayLanguage", "currentDisplayLanguage", "currentLanguage",
+)
+
+
+def _extract_language_scalar(raw_val, root_obj=None, _depth=0):
+    """Trích xuất mã hoặc tên ngôn ngữ dạng chuỗi từ string/dict/Apollo ref của Netflix."""
+    if raw_val is None or _depth > 4:
+        return ""
+    if isinstance(raw_val, str):
+        return _decode_netflix_escapes(raw_val).strip()
+    if isinstance(raw_val, dict):
+        if raw_val.get("isSelected") is False or raw_val.get("selected") is False or raw_val.get("checked") is False:
+            return ""
+        ref = raw_val.get("__ref")
+        if isinstance(ref, str) and ref:
+            if isinstance(root_obj, dict) and isinstance(root_obj.get(ref), dict):
+                resolved = _extract_language_scalar(root_obj[ref], root_obj=root_obj, _depth=_depth + 1)
+                if resolved:
+                    return resolved
+            m = re.search(r'"(?:id|code|bcp47|locale|language|languageCode)"\s*:\s*"([^"]+)"', ref)
+            if m:
+                return _decode_netflix_escapes(m.group(1)).strip()
+            m2 = re.search(r':([A-Za-z]{2,3}(?:[-_][A-Za-z]{2,4})?)$', ref)
+            if m2:
+                return m2.group(1).strip()
+        for k in ("id", "code", "bcp47", "languageCode", "locale", "value", "language", "displayName", "name", "label"):
+            if k in raw_val and raw_val[k] is not None:
+                val = _extract_language_scalar(raw_val[k], root_obj=root_obj, _depth=_depth + 1)
+                if val:
+                    return val
+    return ""
+
+
+def _is_vietnamese_language(raw_val):
+    """Kiểm tra một giá trị ngôn ngữ có phải Tiếng Việt (`vi`, `vi-VN`, `vi-PH`, `Tiếng Việt`,...) không."""
+    s = _extract_language_scalar(raw_val)
+    if not s:
+        return False
+    if _VIETNAMESE_CODE_RE.match(s):
+        return True
+    low = s.lower()
+    return low in ("tiếng việt", "tieng viet", "vietnamese")
+
+
+def _looks_like_language_value(raw_val):
+    s = _extract_language_scalar(raw_val)
+    if not s:
+        return False
+    low = s.lower()
+    if low in _NON_LANG_VALUES:
+        return False
+    return bool(_LANG_CODE_RE.match(s)) or _is_vietnamese_language(s)
+
+
+def _extract_profile_language_from_dict(d, root_obj=None):
+    if not isinstance(d, dict):
+        return ""
+    for key in _PROFILE_LANG_KEYS:
+        if key in d and d[key] is not None:
+            val = _extract_language_scalar(d[key], root_obj=root_obj)
+            if _looks_like_language_value(val):
+                return val
+    return ""
+
+
 def _extract_profile_entries_from_sources(json_objs, html_text=""):
-    """Trích xuất danh sách hồ sơ kèm GUID (`{guid, name, is_kids}`) từ JSON/HTML Netflix."""
+    """Trích xuất danh sách hồ sơ kèm GUID và ngôn ngữ (`{guid, name, is_kids, language}`) từ JSON/HTML Netflix."""
     entries = []
     by_guid = {}
 
-    def add_entry(guid, name="", is_kids=False):
+    def add_entry(guid, name="", is_kids=False, language=""):
         g = _decode_netflix_escapes(str(guid or "")).strip()
         if not g or len(g) < 6 or len(g) > 64 or not re.match(r'^[A-Za-z0-9_\-]+$', g):
             return
         n = _decode_netflix_escapes(str(name or "")).strip()
         if n.lower() in _IGNORED_PROFILE_NAMES:
             n = ""
+        lang = _extract_language_scalar(language)
+        if not _looks_like_language_value(lang):
+            lang = ""
         if g in by_guid:
             if n and not by_guid[g]["name"]:
                 by_guid[g]["name"] = n
             if is_kids:
                 by_guid[g]["is_kids"] = True
+            if lang and (not by_guid[g].get("language") or (_is_vietnamese_language(lang) and not _is_vietnamese_language(by_guid[g].get("language")))):
+                by_guid[g]["language"] = lang
             return
-        item = {"guid": g, "name": n, "is_kids": bool(is_kids)}
+        item = {"guid": g, "name": n, "is_kids": bool(is_kids), "language": lang}
         by_guid[g] = item
         entries.append(item)
 
     for obj in json_objs:
+        root_dict = obj if isinstance(obj, dict) else None
         for d in _iter_nested_dicts(obj):
             if isinstance(d.get("profiles"), dict):
                 for key_guid, item in d["profiles"].items():
@@ -1828,8 +1918,9 @@ def _extract_profile_entries_from_sources(json_objs, html_text=""):
                     name = src.get("profileName") or src.get("name") or item.get("profileName") or ""
                     guid = src.get("guid") or item.get("guid") or key_guid
                     is_kids = bool(src.get("isKids") or item.get("isKids"))
+                    lang = _extract_profile_language_from_dict(src, root_obj=root_dict) or _extract_profile_language_from_dict(item, root_obj=root_dict)
                     if name or (isinstance(key_guid, str) and len(key_guid) >= 16):
-                        add_entry(guid, name, is_kids)
+                        add_entry(guid, name, is_kids, lang)
             elif isinstance(d.get("profiles"), list):
                 for item in d["profiles"]:
                     if isinstance(item, dict) and item.get("guid"):
@@ -1837,6 +1928,7 @@ def _extract_profile_entries_from_sources(json_objs, html_text=""):
                             item.get("guid"),
                             item.get("profileName") or item.get("name") or "",
                             bool(item.get("isKids")),
+                            _extract_profile_language_from_dict(item, root_obj=root_dict),
                         )
             if d.get("guid") and (
                 d.get("__typename") == "Profile"
@@ -1847,7 +1939,12 @@ def _extract_profile_entries_from_sources(json_objs, html_text=""):
                 val_name = d.get("profileName") or d.get("name")
                 if isinstance(val_name, dict):
                     val_name = val_name.get("value")
-                add_entry(d.get("guid"), val_name or "", bool(d.get("isKids")))
+                add_entry(
+                    d.get("guid"),
+                    val_name or "",
+                    bool(d.get("isKids")),
+                    _extract_profile_language_from_dict(d, root_obj=root_dict),
+                )
 
     if html_text:
         decoded = _decode_netflix_escapes(html_text)
@@ -1875,8 +1972,197 @@ def _extract_profile_entries_from_sources(json_objs, html_text=""):
             decoded,
         ):
             add_entry(m.group(2), m.group(1))
+        for m in re.finditer(
+            r'"guid"\s*:\s*"([A-Za-z0-9_\-]{12,48})"[^\{\}]{0,400}?"(?:primaryLanguage|displayLanguage|language)"\s*:\s*"([^"\\]{2,30})"',
+            decoded,
+        ):
+            add_entry(m.group(1), language=m.group(2))
+        for m in re.finditer(
+            r'"(?:primaryLanguage|displayLanguage|language)"\s*:\s*"([^"\\]{2,30})"[^\{\}]{0,400}?"guid"\s*:\s*"([A-Za-z0-9_\-]{12,48})"',
+            decoded,
+        ):
+            add_entry(m.group(2), language=m.group(1))
+        for m in re.finditer(
+            r'"guid"\s*:\s*"([A-Za-z0-9_\-]{12,48})"[^\{\}]{0,400}?"(?:primaryLanguage|displayLanguage)"\s*:\s*\{[^\{\}]{0,200}?"(?:id|code|bcp47|value)"\s*:\s*"([^"\\]{2,30})"',
+            decoded,
+        ):
+            add_entry(m.group(1), language=m.group(2))
 
     return entries
+
+
+class _SelectedLanguageInputParser(HTMLParser):
+    """Đọc ngôn ngữ hiển thị đang được chọn (radio checked / option selected) trên trang `/settings/language/<guid>`."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.selected_language = ""
+        self._in_lang_select = False
+
+    def handle_starttag(self, tag, attrs):
+        if self.selected_language:
+            return
+        tag_l = tag.lower()
+        attr_map = {k.lower(): v for k, v in attrs if k}
+        if tag_l == "select":
+            sig = " ".join(str(attr_map.get(k) or "") for k in ("name", "id", "data-uia", "aria-label")).lower()
+            self._in_lang_select = "lang" in sig or not sig
+            return
+        if tag_l == "input":
+            input_type = (attr_map.get("type") or "").strip().lower()
+            if input_type == "checkbox":
+                return
+            has_checked = "checked" in attr_map and str(attr_map.get("checked") or "").strip().lower() != "false"
+            if not has_checked:
+                return
+            name_attr = (attr_map.get("name") or "").strip().lower()
+            if input_type == "radio" or name_attr in ("language", "displaylanguage", "primarylanguage", "display-language"):
+                val = (attr_map.get("value") or "").strip()
+                if _looks_like_language_value(val):
+                    self.selected_language = val
+            return
+        if tag_l == "option" and self._in_lang_select:
+            has_selected = "selected" in attr_map and str(attr_map.get("selected") or "").strip().lower() != "false"
+            if has_selected:
+                val = (attr_map.get("value") or "").strip()
+                if _looks_like_language_value(val):
+                    self.selected_language = val
+            return
+        if (attr_map.get("role") or "").strip().lower() == "radio":
+            if (attr_map.get("aria-checked") or "").strip().lower() == "true":
+                val = (attr_map.get("value") or attr_map.get("data-value") or "").strip()
+                if _looks_like_language_value(val):
+                    self.selected_language = val
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "select":
+            self._in_lang_select = False
+
+
+def _extract_selected_language_from_page(html_text, guid=""):
+    """Trích xuất ngôn ngữ hiển thị đang được chọn của 1 hồ sơ từ trang `/settings/language/<guid>` (tránh khớp nhầm danh sách tùy chọn)."""
+    if not isinstance(html_text, str) or not html_text:
+        return ""
+
+    runtime_json, extra_jsons = _extract_embedded_runtime_json(html_text)
+    json_objs = ([runtime_json] if isinstance(runtime_json, dict) else []) + list(extra_jsons or [])
+
+    # 1. Tìm đúng Profile node (theo guid hoặc __typename == Profile) trong JSON nhúng
+    for obj in json_objs:
+        root_dict = obj if isinstance(obj, dict) else None
+        for d in _iter_nested_dicts(obj):
+            if guid and d.get("guid") == guid:
+                lang = _extract_profile_language_from_dict(d, root_obj=root_dict)
+                if lang:
+                    return lang
+            if isinstance(d.get("profiles"), dict) and guid and isinstance(d["profiles"].get(guid), dict):
+                item = d["profiles"][guid]
+                summary = item.get("summary")
+                src = summary.get("value") if isinstance(summary, dict) and isinstance(summary.get("value"), dict) else (summary if isinstance(summary, dict) else item)
+                lang = _extract_profile_language_from_dict(src, root_obj=root_dict) or _extract_profile_language_from_dict(item, root_obj=root_dict)
+                if lang:
+                    return lang
+
+    # 2. Tìm khóa ngôn ngữ hiển thị tường minh (primaryLanguage / displayLanguage / selectedDisplayLanguage...)
+    for obj in json_objs:
+        root_dict = obj if isinstance(obj, dict) else None
+        for d in _iter_nested_dicts(obj):
+            for key in _SELECTED_LANG_KEYS:
+                if key in d and d[key] is not None and not isinstance(d[key], list):
+                    val = _extract_language_scalar(d[key], root_obj=root_dict)
+                    if _looks_like_language_value(val):
+                        return val
+            for list_key in ("displayLanguages", "primaryLanguages", "displayLanguageOptions"):
+                if isinstance(d.get(list_key), list):
+                    for opt in d[list_key]:
+                        if isinstance(opt, dict) and (
+                            opt.get("isSelected") is True or opt.get("selected") is True or opt.get("checked") is True
+                        ):
+                            val = _extract_language_scalar(opt, root_obj=root_dict)
+                            if _looks_like_language_value(val):
+                                return val
+
+    # 3. Đọc radio/option đang được checked/selected trong HTML render
+    try:
+        parser = _SelectedLanguageInputParser()
+        parser.feed(html_text)
+        parser.close()
+        if parser.selected_language:
+            return parser.selected_language
+    except Exception:
+        pass
+
+    # 4. Regex dự phòng trên Apollo cache nhúng trong HTML (chỉ khóa primaryLanguage/displayLanguage tường minh)
+    decoded = _decode_netflix_escapes(html_text)
+    for pattern in (
+        r'"(?:primaryLanguage|displayLanguage|selectedDisplayLanguage|primaryDisplayLanguage)"\s*:\s*"([A-Za-z]{2,3}(?:[-_][A-Za-z]{2,4})?)"',
+        r'"(?:primaryLanguage|displayLanguage|selectedDisplayLanguage|primaryDisplayLanguage)"\s*:\s*\{[^\{\}]{0,200}?"(?:id|code|bcp47|value)"\s*:\s*"([A-Za-z]{2,3}(?:[-_][A-Za-z]{2,4})?)"',
+    ):
+        m = re.search(pattern, decoded)
+        if m and _looks_like_language_value(m.group(1)):
+            return m.group(1).strip()
+
+    return ""
+
+
+def _fetch_profile_language_http(session, guid):
+    """Lấy ngôn ngữ hiển thị hiện tại của 1 hồ sơ qua trang `/settings/language/<guid>`."""
+    if session is None or not guid:
+        return ""
+    try:
+        resp = session.get(
+            f"https://www.netflix.com/settings/language/{guid}",
+            allow_redirects=True,
+            timeout=8,
+        )
+        if resp and resp.ok and "login" not in (resp.url or "").lower():
+            return _extract_selected_language_from_page(resp.text, guid=guid)
+    except Exception:
+        pass
+    return ""
+
+
+def _find_vietnamese_profile_http(session, profile_entries):
+    """Kiểm tra trước xem có hồ sơ nào đã đặt sẵn Tiếng Việt không. Trả về hồ sơ đầu tiên có Tiếng Việt hoặc None."""
+    if not profile_entries:
+        return None
+
+    # Ưu tiên kiểm tra hồ sơ thường trước, hồ sơ trẻ em sau
+    ordered = [e for e in profile_entries if not e.get("is_kids")] + [e for e in profile_entries if e.get("is_kids")]
+
+    # 1. Kiểm tra ngay ngôn ngữ đã có sẵn từ JSON/HTML các trang đã tải
+    for entry in ordered:
+        lang = entry.get("language") or ""
+        if _is_vietnamese_language(lang):
+            return {
+                "guid": entry.get("guid") or "",
+                "name": entry.get("name") or "",
+                "is_kids": bool(entry.get("is_kids")),
+                "language": lang,
+            }
+
+    if session is None:
+        return None
+
+    # 2. Với các hồ sơ chưa rõ ngôn ngữ, gọi `/settings/language/<guid>` và dừng ngay khi gặp hồ sơ Tiếng Việt
+    for entry in ordered[:6]:
+        if entry.get("language"):
+            continue
+        guid = (entry.get("guid") or "").strip()
+        if not guid:
+            continue
+        lang = _fetch_profile_language_http(session, guid)
+        if lang:
+            entry["language"] = lang
+            if _is_vietnamese_language(lang):
+                return {
+                    "guid": guid,
+                    "name": entry.get("name") or "",
+                    "is_kids": bool(entry.get("is_kids")),
+                    "language": lang,
+                }
+
+    return None
 
 
 def _parse_viewing_date_to_datetime(raw_val):
@@ -2213,8 +2499,13 @@ def _collect_netflix_account_info(session, initial_html, status_code, initial_sn
     if not (session is not None and isinstance(html_str, str) and len(html_str) > 100):
         return info
 
+    fetched_urls = set()
+
     def fetch_and_merge(url):
         nonlocal info, build_id, auth_url, profile_entries
+        if url in fetched_urls:
+            return
+        fetched_urls.add(url)
         try:
             resp = session.get(url, allow_redirects=True, timeout=10)
             if resp and resp.ok and "login" not in (resp.url or "").lower():
@@ -2239,8 +2530,15 @@ def _collect_netflix_account_info(session, initial_html, status_code, initial_sn
                     existing_guids = {e["guid"]: e for e in profile_entries}
                     for entry in more_entries:
                         if entry["guid"] in existing_guids:
-                            if entry["name"] and not existing_guids[entry["guid"]]["name"]:
-                                existing_guids[entry["guid"]]["name"] = entry["name"]
+                            cur = existing_guids[entry["guid"]]
+                            if entry["name"] and not cur["name"]:
+                                cur["name"] = entry["name"]
+                            if entry.get("is_kids"):
+                                cur["is_kids"] = True
+                            entry_lang = entry.get("language") or ""
+                            cur_lang = cur.get("language") or ""
+                            if entry_lang and (not cur_lang or (_is_vietnamese_language(entry_lang) and not _is_vietnamese_language(cur_lang))):
+                                cur["language"] = entry_lang
                         else:
                             existing_guids[entry["guid"]] = entry
                             profile_entries.append(entry)
@@ -2263,11 +2561,33 @@ def _collect_netflix_account_info(session, initial_html, status_code, initial_sn
     _last_check_details.build_id = build_id
 
     if status_code == 'LIVE' and (profile_entries or build_id):
-        try:
-            viewing_info = _collect_viewing_activity_http(session, profile_entries, build_id=build_id)
-            info.update(viewing_info)
-        except Exception:
-            pass
+        # Kiểm tra trước xem đã có hồ sơ nào dùng Tiếng Việt chưa; nếu có thì bỏ qua bước check lịch sử xem và gửi thẳng tài khoản
+        if profile_entries and not any(e.get("language") for e in profile_entries):
+            fetch_and_merge("https://www.netflix.com/profiles/manage")
+
+        vi_profile = None
+        if profile_entries:
+            try:
+                vi_profile = _find_vietnamese_profile_http(session, profile_entries)
+            except Exception:
+                vi_profile = None
+
+        if vi_profile:
+            info["has_vietnamese_profile"] = True
+            info["target_profile"] = {
+                "guid": vi_profile.get("guid") or "",
+                "name": vi_profile.get("name") or "",
+                "last_watched": "",
+                "language": vi_profile.get("language") or "vi",
+                "already_vietnamese": True,
+            }
+        else:
+            info["has_vietnamese_profile"] = False
+            try:
+                viewing_info = _collect_viewing_activity_http(session, profile_entries, build_id=build_id)
+                info.update(viewing_info)
+            except Exception:
+                pass
 
     return info
 
@@ -3646,7 +3966,7 @@ def switch_netflix_profile_to_vietnamese(
 
 
 def _apply_profile_language_for_allocation(acc, account_info=None, auth_url="", build_id=""):
-    """Chọn hồ sơ ít xem nhất của tài khoản đã cấp và đổi ngôn ngữ sang Tiếng Việt."""
+    """Nếu tài khoản đã có hồ sơ Tiếng Việt thì giữ nguyên và gửi thẳng; ngược lại đổi hồ sơ ít xem nhất sang Tiếng Việt."""
     info = account_info if isinstance(account_info, dict) else acc.parsed_account_info
     if not isinstance(info, dict) or not info:
         return None
@@ -3656,7 +3976,32 @@ def _apply_profile_language_for_allocation(acc, account_info=None, auth_url="", 
         if profiles:
             target = {"guid": "", "name": str(profiles[0]), "last_watched": info.get("last_watched") or ""}
     if not target or not (target.get("guid") or target.get("name")):
+        if info.get("has_vietnamese_profile"):
+            return {
+                "guid": "",
+                "name": "",
+                "last_watched": acc.last_watched_label or "",
+                "already_vietnamese": True,
+                "language_switched": False,
+                "language_message": "Tài khoản đã có sẵn hồ sơ Tiếng Việt, gửi thẳng tài khoản.",
+            }
         return None
+
+    already_vi = bool(
+        info.get("has_vietnamese_profile")
+        or target.get("already_vietnamese")
+        or _is_vietnamese_language(target.get("language"))
+    )
+    if already_vi:
+        label = target.get("name") or target.get("guid") or "mặc định"
+        return {
+            "guid": target.get("guid") or "",
+            "name": target.get("name") or "",
+            "last_watched": target.get("last_watched") or acc.last_watched_label or "",
+            "already_vietnamese": True,
+            "language_switched": False,
+            "language_message": f"Hồ sơ '{label}' đã có sẵn Tiếng Việt, gửi thẳng tài khoản.",
+        }
 
     region_code = (info.get("region_code") or "").strip().upper()
     if not region_code and info.get("region"):
@@ -3674,6 +4019,7 @@ def _apply_profile_language_for_allocation(acc, account_info=None, auth_url="", 
         "guid": target.get("guid") or "",
         "name": target.get("name") or "",
         "last_watched": target.get("last_watched") or acc.last_watched_label or "",
+        "already_vietnamese": False,
         "language_switched": bool(switched),
         "language_message": lang_msg,
     }
@@ -3873,16 +4219,51 @@ def fetch_account():
                 getattr(_last_check_details, 'build_id', ''),
             )
 
-        known_candidates = [c for c in candidates if c.has_viewing_history]
-        unknown_candidates = [c for c in candidates if not c.has_viewing_history]
         fresh_live_map = {}
+        found_ready_vietnamese = False
 
-        # Nếu chưa có đủ tài khoản đã biết lịch sử xem, quét nhanh tối đa FETCH_VIEWING_SCAN_LIMIT acc để so sánh ngày xem xa nhất
-        if len(candidates) > 1 and unknown_candidates and len(known_candidates) < FETCH_VIEWING_SCAN_LIMIT:
+        # Ưu tiên kiểm tra trước các tài khoản trong kho đã ghi nhận sẵn hồ sơ Tiếng Việt để gửi thẳng luôn
+        vietnamese_candidates = [c for c in candidates if c.has_vietnamese_profile]
+        for vc in vietnamese_candidates:
+            check_started = time.perf_counter()
+            st_v, msg_v, info_v, auth_v, build_v = _check_cookie_isolated(vc.cookies)
+            durations['check'] = durations.get('check', 0) + (time.perf_counter() - check_started)
+
+            locked_v = (AccountVault.unassigned_candidates(plan).filter_by(id=vc.id)
+                        .populate_existing().with_for_update().first())
+            if locked_v is None:
+                return jsonify(success=False, vault_checks=vault_checks,
+                               message="Trạng thái kho đã thay đổi. Yêu cầu này chưa cấp tài khoản."), 409
+            locked_v.record_check(st_v)
+            if info_v:
+                locked_v.record_account_info(info_v)
+            db.session.commit()
+            if st_v == 'UNKNOWN':
+                if current_user.role == 'admin':
+                    vault_checks.append(format_vault_check(locked_v))
+                return jsonify(success=False, account_id=locked_v.id if current_user.role == 'admin' else None,
+                               subscription_label=locked_v.subscription_label, vault_checks=vault_checks,
+                               message=f"{msg_v} Yêu cầu này chưa cấp tài khoản."), 503
+            if st_v == 'LIVE':
+                fresh_live_map[locked_v.id] = (msg_v, info_v, auth_v, build_v)
+                if isinstance(info_v, dict) and info_v.get('has_vietnamese_profile'):
+                    found_ready_vietnamese = True
+                    break
+            elif current_user.role == 'admin':
+                vault_checks.append(format_vault_check(locked_v))
+
+        if vietnamese_candidates:
+            candidates = AccountVault.unassigned_candidates(plan).order_by(AccountVault.id.asc()).all()
+
+        known_candidates = [c for c in candidates if c.has_viewing_history or c.has_vietnamese_profile]
+        unknown_candidates = [c for c in candidates if not (c.has_viewing_history or c.has_vietnamese_profile)]
+
+        # Nếu chưa có tài khoản sẵn Tiếng Việt và chưa đủ tài khoản đã biết lịch sử xem, quét nhanh tối đa FETCH_VIEWING_SCAN_LIMIT acc để so sánh ngày xem xa nhất
+        if not found_ready_vietnamese and len(candidates) > 1 and unknown_candidates and len(known_candidates) < FETCH_VIEWING_SCAN_LIMIT:
             scan_budget = min(len(unknown_candidates), FETCH_VIEWING_SCAN_LIMIT)
             to_scan = unknown_candidates[:scan_budget]
 
-            # Kiểm tra acc đầu tiên trước để dừng sớm nếu hệ thống Netflix đang lỗi (outage)
+            # Kiểm tra acc đầu tiên trước để dừng sớm nếu hệ thống Netflix đang lỗi (outage) hoặc đã có sẵn hồ sơ Tiếng Việt
             first_cand = to_scan[0]
             check_started = time.perf_counter()
             st0, msg0, info0, auth0, build0 = _check_cookie_isolated(first_cand.cookies)
@@ -3905,11 +4286,13 @@ def fetch_account():
                                message=f"{msg0} Yêu cầu này chưa cấp tài khoản."), 503
             if st0 == 'LIVE':
                 fresh_live_map[locked0.id] = (msg0, info0, auth0, build0)
+                if isinstance(info0, dict) and info0.get('has_vietnamese_profile'):
+                    found_ready_vietnamese = True
             elif current_user.role == 'admin':
                 vault_checks.append(format_vault_check(locked0))
 
-            # Quét song song các acc còn lại trong batch so sánh (chỉ HTTP thuần, không chạm DB trong worker)
-            rest_scan = to_scan[1:]
+            # Nếu acc đầu tiên chưa có sẵn Tiếng Việt, quét song song các acc còn lại trong batch so sánh (chỉ HTTP thuần, không chạm DB trong worker)
+            rest_scan = [] if found_ready_vietnamese else to_scan[1:]
             if rest_scan:
                 batch_started = time.perf_counter()
                 scan_inputs = [(c.id, c.cookies) for c in rest_scan]
@@ -3932,10 +4315,10 @@ def fetch_account():
                     elif current_user.role == 'admin':
                         vault_checks.append(format_vault_check(locked))
 
-            # Tải lại danh sách khả dụng sau khi đã cập nhật lịch sử xem và sắp xếp ưu tiên ngày xem xa nhất trước
+            # Tải lại danh sách khả dụng sau khi đã cập nhật lịch sử xem và sắp xếp ưu tiên
             candidates = AccountVault.unassigned_candidates(plan).order_by(AccountVault.id.asc()).all()
 
-        # Sắp xếp ưu tiên: Chưa xem -> Ngày xem xa nhất (VD 03/02/2026 trước 04/12/2026) -> Chưa có dữ liệu xem
+        # Sắp xếp ưu tiên: Sẵn Tiếng Việt -> Chưa xem -> Ngày xem xa nhất (VD 03/02/2026 trước 04/12/2026) -> Chưa có dữ liệu xem
         candidates.sort(key=lambda acc: acc.viewing_priority_key)
 
         for acc in candidates:

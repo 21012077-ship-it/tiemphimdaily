@@ -1066,7 +1066,7 @@
                                         <div id="vault-subscription-{{ acc.id }}" class="{{ 'font-bold text-green-700' if acc.last_subscription_result == 'LIVE' else '' }}">{{ acc.subscription_label }}</div>
                                         <div id="vault-meta-{{ acc.id }}" class="text-[11px] text-gray-500 mt-0.5 {% if not info and not acc.last_watched_label %}hidden{% endif %}">
                                             {% if info or acc.last_watched_label %}
-                                                {{ [info.get('region') if info else None, info.get('next_billing') if info else None, ('Xem: ' + acc.last_watched_label) if acc.last_watched_label else None]|select|join(' · ') }}
+                                                {{ [info.get('region') if info else None, info.get('next_billing') if info else None, 'Sẵn Tiếng Việt' if (info and info.get('has_vietnamese_profile')) else (('Xem: ' + acc.last_watched_label) if acc.last_watched_label else None)]|select|join(' · ') }}
                                             {% endif %}
                                         </div>
                                     </td>
@@ -2211,7 +2211,10 @@
                     const metaEl = document.getElementById('vault-meta-' + account.id);
                     const info = account.account_info || {};
                     const watchedLabel = account.last_watched_label || info.last_watched || '';
-                    const metaParts = [info.region, info.next_billing, watchedLabel ? `Xem: ${watchedLabel}` : ''].filter(Boolean);
+                    const statusNote = (account.has_vietnamese_profile || info.has_vietnamese_profile)
+                        ? 'Sẵn Tiếng Việt'
+                        : (watchedLabel ? `Xem: ${watchedLabel}` : '');
+                    const metaParts = [info.region, info.next_billing, statusNote].filter(Boolean);
                     if (metaEl) {
                         metaEl.textContent = metaParts.join(' · ');
                         metaEl.classList.toggle('hidden', metaParts.length === 0);
@@ -2244,7 +2247,10 @@
                     const badgeEl = document.getElementById('fetch_target_profile_badge');
                     const metaEl = document.getElementById('fetch_target_profile_meta');
                     nameEl.textContent = sp?.name || 'Mặc định';
-                    if (sp?.language_switched) {
+                    if (sp?.already_vietnamese) {
+                        badgeEl.textContent = 'Sẵn Tiếng Việt';
+                        badgeEl.className = 'px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-700';
+                    } else if (sp?.language_switched) {
                         badgeEl.textContent = 'Đã đổi Tiếng Việt';
                         badgeEl.className = 'px-2 py-0.5 rounded-full text-[11px] font-bold bg-green-100 text-green-700';
                     } else if (sp) {

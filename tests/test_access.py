@@ -1119,6 +1119,330 @@ class AccessTests(unittest.TestCase):
                 m.AccountVault.query.filter(m.AccountVault.email.in_(emails)).delete()
                 m.db.session.commit()
 
+    def test_vietnamese_profile_detection_skips_viewing_history_and_sends_account_directly(self):
+        m = self.module
+
+        # 1. Language scalar & Vietnamese matching (including Apollo refs, excluding non-Vietnamese strings)
+        self.assertTrue(m._is_vietnamese_language("vi"))
+        self.assertTrue(m._is_vietnamese_language("vi-VN"))
+        self.assertTrue(m._is_vietnamese_language("vi-PH"))
+        self.assertTrue(m._is_vietnamese_language("Tiếng Việt"))
+        self.assertTrue(m._is_vietnamese_language({"id": "vi-ES", "name": "Tiếng Việt"}))
+        self.assertTrue(m._is_vietnamese_language({"__ref": 'Language:{"id":"vi-US"}'}))
+        self.assertFalse(m._is_vietnamese_language("en-US"))
+        self.assertFalse(m._is_vietnamese_language("video"))
+        self.assertFalse(m._is_vietnamese_language({"id": "vi-VN", "isSelected": False}))
+
+        # 2. `/settings/language/<guid>` parsing must NOT false-positive on unselected vi option or secondary checkbox
+        en_lang_page = (
+            '<html><body>'
+            '<input type="radio" name="displayLanguage" value="en-US" checked />'
+            '<input type="radio" name="displayLanguage" value="vi-PH" /> Tiếng Việt'
+            '<input type="checkbox" name="secondaryLanguages" value="vi" checked />'
+            '<script>{"availableLanguages":["en-US","vi-PH"],"primaryLanguage":"en-US"}</script>'
+            '</body></html>'
+        )
+        self.assertEqual(m._extract_selected_language_from_page(en_lang_page, guid="GUID_EN_00000001"), "en-US")
+        self.assertFalse(m._is_vietnamese_language(m._extract_selected_language_from_page(en_lang_page, guid="GUID_EN_00000001")))
+
+        vi_radio_page = (
+            '<html><body>'
+            '<input type="radio" name="displayLanguage" value="en-US" />'
+            '<input type="radio" name="displayLanguage" value="vi-VN" checked /> Tiếng Việt'
+            '</body></html>'
+        )
+        self.assertEqual(m._extract_selected_language_from_page(vi_radio_page, guid="GUID_VI_00000002"), "vi-VN")
+
+        vi_apollo_page = (
+            '<html><script type="application/json">'
+            '{"Profile:{\\"guid\\":\\"GUID_VI_00000002\\"}":'
+            '{"__typename":"Profile","guid":"GUID_VI_00000002","name":"Linh","primaryLanguage":"vi-PH"}}'
+            '</script><body>Language</body></html>'
+        )
+        self.assertEqual(m._extract_selected_language_from_page(vi_apollo_page, guid="GUID_VI_00000002"), "vi-PH")
+
+        # 3. _collect_netflix_account_info skips _collect_viewing_activity_http when a profile already has Vietnamese
+        class FakeResp:
+            def __init__(self, url, text):
+                self.url = url
+                self.ok = True
+                self.text = text
+
+        html_with_vi_profile = (
+            '<html><head><script>netflix.reactContext = {'
+            '"models":{"userInfo":{"data":{"countryOfSignup":"US","emailAddress":"hasvi@example.invalid","membershipStatus":"CURRENT_MEMBER"}},'
+            '"membership":{"data":{"localizedPlanName":"Premium","nextBillingDate":"10 Jan 2027","paymentMethods":[{"mopType":"VISA","lastFour":"1111"}]}}}'
+            '}; netflix.falcorCache = {"profiles":{'
+            '"GUID_EN_00000001":{"summary":{"value":{"guid":"GUID_EN_00000001","profileName":"Alex","language":"en"}}},'
+            '"GUID_VI_00000002":{"summary":{"value":{"guid":"GUID_VI_00000002","profileName":"Linh","language":"vi-US"}}}'
+            '}};</script></head><body>Next payment 10 Jan 2027</body></html>'
+        )
+
+        class FakeSessionNoExtra:
+            def __init__(self):
+                self.get_urls = []
+                self.post_urls = []
+
+            def get(self, url, **_kwargs):
+                self.get_urls.append(url)
+                return FakeResp(url, html_with_vi_profile)
+
+            def post(self, url, **_kwargs):
+                self.post_urls.append(url)
+                return FakeResp(url, "{}")
+
+        sess_vi = FakeSessionNoExtra()
+        with patch.object(m, "_collect_viewing_activity_http", side_effect=AssertionError("Must NOT check viewing history")) as mock_vh:
+            collected_vi = m._collect_netflix_account_info(sess_vi, html_with_vi_profile, "LIVE")
+            mock_vh.assert_not_called()
+
+        self.assertTrue(collected_vi["has_vietnamese_profile"])
+        self.assertEqual(collected_vi["target_profile"]["guid"], "GUID_VI_00000002")
+        self.assertEqual(collected_vi["target_profile"]["name"], "Linh")
+        self.assertTrue(collected_vi["target_profile"]["already_vietnamese"])
+        self.assertNotIn("last_watched", collected_vi)
+        self.assertIn("Target Profile: Linh (Sẵn Tiếng Việt)", m.format_account_info_text(collected_vi))
+
+        # 3b. When /YourAccount omits language, checks `/settings/language/<guid>` first and skips viewing history upon finding Vietnamese
+        html_no_lang = (
+            '<html><head><script>netflix.reactContext = {'
+            '"models":{"userInfo":{"data":{"countryOfSignup":"PH","emailAddress":"subvi@example.invalid","membershipStatus":"CURRENT_MEMBER"}},'
+            '"membership":{"data":{"localizedPlanName":"Premium","nextBillingDate":"10 Jan 2027","paymentMethods":[{"mopType":"VISA","lastFour":"2222"}]}}}'
+            '}; netflix.falcorCache = {"profiles":{'
+            '"GUID_EN_00000001":{"summary":{"value":{"guid":"GUID_EN_00000001","profileName":"Alex"}}},'
+            '"GUID_VI_00000002":{"summary":{"value":{"guid":"GUID_VI_00000002","profileName":"Linh"}}}'
+            '}};</script></head><body>Next payment 10 Jan 2027</body></html>'
+        )
+
+        class FakeSessionLangPage:
+            def __init__(self):
+                self.visited = []
+
+            def get(self, url, **_kwargs):
+                self.visited.append(url)
+                if "GUID_EN_00000001" in url:
+                    return FakeResp(url, en_lang_page)
+                if "GUID_VI_00000002" in url:
+                    return FakeResp(url, vi_apollo_page)
+                return FakeResp(url, html_no_lang)
+
+        sess_sub = FakeSessionLangPage()
+        with patch.object(m, "_collect_viewing_activity_http", side_effect=AssertionError("Must NOT check viewing history")):
+            collected_sub = m._collect_netflix_account_info(sess_sub, html_no_lang, "LIVE")
+
+        self.assertTrue(collected_sub["has_vietnamese_profile"])
+        self.assertEqual(collected_sub["target_profile"]["guid"], "GUID_VI_00000002")
+        self.assertTrue(any("/settings/language/GUID_VI_00000002" in u for u in sess_sub.visited))
+
+        # 4. /fetch_account short-circuits when first unchecked account already has Vietnamese (no extra scan, no language switch)
+        client = self.web.test_client()
+        client.post("/login", data={"username": "test-admin", "password": self.password})
+        emails = ["vi-first@example.invalid", "nonvi-second@example.invalid"]
+        with self.web.app_context():
+            acc_vi = m.AccountVault(
+                email=emails[0], password="pw1", plan="Standard",
+                cookies="NetflixId=vi_ready; SecureNetflixId=s1;", status="Chưa Check",
+            )
+            acc_other = m.AccountVault(
+                email=emails[1], password="pw2", plan="Standard",
+                cookies="NetflixId=non_vi; SecureNetflixId=s2;", status="Chưa Check",
+            )
+            m.db.session.add_all([acc_vi, acc_other])
+            m.db.session.commit()
+            vi_id, other_id = acc_vi.id, acc_other.id
+
+        checked_cookies = []
+
+        def fake_check_vi_first(cookie_text):
+            checked_cookies.append(cookie_text)
+            if "vi_ready" in cookie_text:
+                m._last_check_details.info = {
+                    "status": "Active",
+                    "plan": "Standard",
+                    "profiles": ["Alex", "Linh"],
+                    "has_vietnamese_profile": True,
+                    "target_profile": {
+                        "guid": "GUID_VI_00000002",
+                        "name": "Linh",
+                        "language": "vi-VN",
+                        "already_vietnamese": True,
+                        "last_watched": "",
+                    },
+                }
+                return "LIVE", "Cookie hoạt động."
+            m._last_check_details.info = {
+                "status": "Active",
+                "plan": "Standard",
+                "profiles": ["John"],
+                "has_vietnamese_profile": False,
+                "never_watched": True,
+                "last_watched": "Chưa xem",
+                "target_profile": {"guid": "GUID_JOHN_0000001", "name": "John", "last_watched": "Chưa xem"},
+            }
+            return "LIVE", "Cookie hoạt động."
+
+        try:
+            with patch.object(m, "check_netflix_cookie_live", side_effect=fake_check_vi_first), patch.object(
+                m, "switch_netflix_profile_to_vietnamese", side_effect=AssertionError("Must NOT switch language")
+            ) as mock_switch, patch.object(
+                m, "get_netflix_login_url", return_value="https://netflix.com/?nftoken=VI_DIRECT_TOKEN"
+            ):
+                res = client.post("/fetch_account", json={"plan": "Standard"})
+
+            self.assertEqual(res.status_code, 200)
+            body = res.get_json()
+            self.assertTrue(body["success"])
+            self.assertEqual(body["account"]["id"], vi_id)
+            self.assertTrue(body["account"]["has_vietnamese_profile"])
+            self.assertEqual(body["selected_profile"]["name"], "Linh")
+            self.assertTrue(body["selected_profile"]["already_vietnamese"])
+            self.assertFalse(body["selected_profile"]["language_switched"])
+            self.assertIn("sẵn Tiếng Việt", body["selected_profile"]["language_message"])
+            mock_switch.assert_not_called()
+            # Must short-circuit after first account and NOT scan the second account!
+            self.assertEqual(len(checked_cookies), 1)
+            self.assertIn("vi_ready", checked_cookies[0])
+
+            # 5. Also verify /check_account/<id> with allocate=True skips language switch when already Vietnamese
+            with self.web.app_context():
+                acc_row = m.db.session.get(m.AccountVault, other_id)
+                acc_row.cookies = "NetflixId=vi_ready_row; SecureNetflixId=s3;"
+                m.db.session.commit()
+
+            with patch.object(m, "check_netflix_cookie_live", side_effect=fake_check_vi_first), patch.object(
+                m, "switch_netflix_profile_to_vietnamese", side_effect=AssertionError("Must NOT switch language")
+            ) as mock_switch_row, patch.object(
+                m, "get_netflix_login_url", return_value="https://netflix.com/?nftoken=VI_ROW_TOKEN"
+            ):
+                row_res = client.post(f"/check_account/{other_id}", json={"allocate": True})
+
+            self.assertEqual(row_res.status_code, 200)
+            row_body = row_res.get_json()
+            self.assertTrue(row_body["allocated"])
+            self.assertTrue(row_body["selected_profile"]["already_vietnamese"])
+            self.assertFalse(row_body["selected_profile"]["language_switched"])
+            mock_switch_row.assert_not_called()
+        finally:
+            with self.web.app_context():
+                m.AccountVault.query.filter(m.AccountVault.email.in_(emails)).delete()
+                m.db.session.commit()
+
+        # 6. Pre-checked Vietnamese account in DB is sent straight away without scanning other unchecked accounts,
+        #    and when no profile has Vietnamese, _collect_netflix_account_info falls back to viewing history.
+        html_en_only = (
+            '<html><head><script>netflix.reactContext = {'
+            '"models":{"userInfo":{"data":{"countryOfSignup":"US","emailAddress":"enonly@example.invalid","membershipStatus":"CURRENT_MEMBER"}},'
+            '"membership":{"data":{"localizedPlanName":"Premium","nextBillingDate":"10 Jan 2027","paymentMethods":[{"mopType":"VISA","lastFour":"3333"}]}}}'
+            '}; netflix.falcorCache = {"profiles":{'
+            '"GUID_EN_00000001":{"summary":{"value":{"guid":"GUID_EN_00000001","profileName":"Alex","language":"en-US"}}}'
+            '}};</script></head><body>Next payment 10 Jan 2027</body></html>'
+        )
+        class FakeSessionEnOnly:
+            def get(self, url, **_kwargs):
+                return FakeResp(url, html_en_only)
+
+        with patch.object(
+            m, "_collect_viewing_activity_http",
+            return_value={
+                "last_watched": "05/03/2026",
+                "last_watched_iso": "2026-03-05",
+                "target_profile": {"guid": "GUID_EN_00000001", "name": "Alex", "last_watched": "05/03/2026"},
+            },
+        ) as mock_vh_fallback:
+            collected_en = m._collect_netflix_account_info(FakeSessionEnOnly(), html_en_only, "LIVE")
+            mock_vh_fallback.assert_called_once()
+        self.assertFalse(collected_en["has_vietnamese_profile"])
+        self.assertEqual(collected_en["last_watched"], "05/03/2026")
+
+        pre_emails = ["unchecked-a@example.invalid", "prechecked-vi@example.invalid"]
+        with self.web.app_context():
+            acc_u = m.AccountVault(
+                email=pre_emails[0], password="pw1", plan="Basic",
+                cookies="NetflixId=non_vi_a; SecureNetflixId=s1;", status="Chưa Check",
+            )
+            acc_pre = m.AccountVault(
+                email=pre_emails[1], password="pw2", plan="Basic",
+                cookies="NetflixId=vi_ready_pre; SecureNetflixId=s2;", status="Đã Live", subscription_check="LIVE",
+            )
+            acc_pre.record_account_info({
+                "status": "Active",
+                "plan": "Basic",
+                "profiles": ["Linh"],
+                "has_vietnamese_profile": True,
+                "target_profile": {"guid": "GUID_VI_00000002", "name": "Linh", "language": "vi-VN", "already_vietnamese": True},
+            })
+            m.db.session.add_all([acc_u, acc_pre])
+            m.db.session.commit()
+            pre_id = acc_pre.id
+
+        checked_pre = []
+
+        def fake_check_pre(cookie_text):
+            checked_pre.append(cookie_text)
+            st, msg = fake_check_vi_first(cookie_text)
+            if isinstance(m._last_check_details.info, dict):
+                m._last_check_details.info = dict(m._last_check_details.info, plan="Basic")
+            return st, msg
+
+        try:
+            with patch.object(m, "check_netflix_cookie_live", side_effect=fake_check_pre), patch.object(
+                m, "switch_netflix_profile_to_vietnamese", side_effect=AssertionError("Must NOT switch language")
+            ), patch.object(
+                m, "get_netflix_login_url", return_value="https://netflix.com/?nftoken=PRE_VI_TOKEN"
+            ):
+                pre_res = client.post("/fetch_account", json={"plan": "Basic"})
+
+            self.assertEqual(pre_res.status_code, 200)
+            pre_body = pre_res.get_json()
+            self.assertEqual(pre_body["account"]["id"], pre_id)
+            self.assertTrue(pre_body["selected_profile"]["already_vietnamese"])
+            self.assertEqual(len(checked_pre), 1)
+            self.assertIn("vi_ready_pre", checked_pre[0])
+        finally:
+            with self.web.app_context():
+                m.AccountVault.query.filter(m.AccountVault.email.in_(pre_emails)).delete()
+                m.db.session.commit()
+
+        # 7. When first unchecked account has NO Vietnamese (even if never watched) and second HAS Vietnamese,
+        #    /fetch_account prioritizes the Vietnamese account and sends it directly without switching language
+        mix_emails = ["never-watched-nonvi@example.invalid", "second-has-vi@example.invalid"]
+        with self.web.app_context():
+            acc_nv = m.AccountVault(
+                email=mix_emails[0], password="pw1", plan="Mobile",
+                cookies="NetflixId=non_vi_first; SecureNetflixId=s1;", status="Chưa Check",
+            )
+            acc_sv = m.AccountVault(
+                email=mix_emails[1], password="pw2", plan="Mobile",
+                cookies="NetflixId=vi_ready_second; SecureNetflixId=s2;", status="Chưa Check",
+            )
+            m.db.session.add_all([acc_nv, acc_sv])
+            m.db.session.commit()
+            sv_id = acc_sv.id
+
+        def fake_check_mix(cookie_text):
+            st, msg = fake_check_vi_first(cookie_text)
+            if isinstance(m._last_check_details.info, dict):
+                m._last_check_details.info = dict(m._last_check_details.info, plan="Mobile")
+            return st, msg
+
+        try:
+            with patch.object(m, "check_netflix_cookie_live", side_effect=fake_check_mix), patch.object(
+                m, "switch_netflix_profile_to_vietnamese", side_effect=AssertionError("Must NOT switch language")
+            ), patch.object(
+                m, "get_netflix_login_url", return_value="https://netflix.com/?nftoken=SECOND_VI_TOKEN"
+            ):
+                mix_res = client.post("/fetch_account", json={"plan": "Mobile"})
+
+            self.assertEqual(mix_res.status_code, 200)
+            mix_body = mix_res.get_json()
+            self.assertEqual(mix_body["account"]["id"], sv_id)
+            self.assertTrue(mix_body["selected_profile"]["already_vietnamese"])
+            self.assertFalse(mix_body["selected_profile"]["language_switched"])
+        finally:
+            with self.web.app_context():
+                m.AccountVault.query.filter(m.AccountVault.email.in_(mix_emails)).delete()
+                m.db.session.commit()
+
 
 if __name__ == "__main__":
     unittest.main()
